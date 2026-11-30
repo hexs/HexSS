@@ -53,6 +53,7 @@ class CameraManager:
         self.latest_frames = {}
         self.threads = {}
         self.running = {}
+        self.locks = {}
 
     def get_list(self):
         return [{"id": i, "name": n, "connected": i in self.active_caps} for i, n in enumerate(self.available_cameras)]
@@ -61,22 +62,29 @@ class CameraManager:
         if cam_id not in self.active_caps:
             cap = cv2.VideoCapture(cam_id, self.api_pref)
             if cap.isOpened():
+                if self.os_name == 'Linux':
+                    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'MJPG'))
                 self.active_caps[cam_id] = cap
+                self.locks[cam_id] = threading.Lock()
                 self.running[cam_id] = True
                 self.latest_frames[cam_id] = None
                 thread = threading.Thread(target=self._update_frame, args=(cam_id,), daemon=True)
                 self.threads[cam_id] = thread
                 thread.start()
-
                 return True
         return False
 
     def _update_frame(self, cam_id):
         while self.running.get(cam_id, False):
-            if cam_id in self.active_caps:
-                ret, frame = self.active_caps[cam_id].read()
-                if ret:
-                    self.latest_frames[cam_id] = frame
+            cap = self.active_caps.get(cam_id)
+            if cap is None:
+                break
+            with self.locks[cam_id]:
+                ret, frame = cap.read()
+            if ret:
+                self.latest_frames[cam_id] = frame
+            else:
+                time.sleep(0.01)
 
     def disconnect(self, cam_id):
         if cam_id in self.active_caps:
@@ -94,15 +102,23 @@ class CameraManager:
         return False
 
     def set_prop(self, cam_id, prop_name, prop_val):
-        if cam_id in self.active_caps:
-            try:
-                prop_id = getattr(cv2, prop_name)
-                print(prop_name, prop_id, prop_val)
-                self.active_caps[cam_id].set(prop_id, float(prop_val))
-                return True
-            except AttributeError:
-                print(f"Unknown OpenCV Property: {prop_name}")
-        return False
+        cap = self.active_caps.get(cam_id)
+        if cap is None:
+            return False
+        try:
+            prop_id = getattr(cv2, prop_name)
+        except AttributeError:
+            print(f"Unknown OpenCV Property: {prop_name}")
+            return False
+
+        if prop_name == 'CAP_PROP_FOURCC' and isinstance(prop_val, str):
+            prop_val = cv2.VideoWriter_fourcc(*prop_val[:4])
+
+        with self.locks[cam_id]:
+            ok = cap.set(prop_id, float(prop_val))
+            actual = cap.get(prop_id)
+        print(f"set {prop_name}={prop_val} -> ok={ok}, actual={actual}")
+        return ok
 
     def read(self, cam_id):
         if cam_id in self.latest_frames:
@@ -121,7 +137,7 @@ app = Flask(__name__,
 
 
 def get_profile_path(profile_name):
-    safe_name = "".text if not profile_name else "".join(c for c in profile_name if c.isalnum() or c in ('_', '-'))
+    safe_name = "".join(c for c in (profile_name or '') if c.isalnum() or c in ('_', '-'))
     return os.path.join(PROFILE_DIR, f"{safe_name or 'default'}.json")
 
 

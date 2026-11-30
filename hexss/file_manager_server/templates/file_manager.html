@@ -53,7 +53,17 @@
             </svg>
             New Folder
         </button>
+
+        <input type="search" id="filter-input" class="filter-input" placeholder="Filter by name  ( / )"
+               autocomplete="off" spellcheck="false" aria-label="Filter by name">
     </form>
+
+    <div id="selection-bar" class="selection-bar" role="toolbar" aria-label="Selection actions">
+        <strong id="selection-count">0 selected</strong>
+        <button type="button" id="sel-download" class="btn btn-outline btn-sm">Download</button>
+        <button type="button" id="sel-delete" class="btn btn-outline btn-sm">Delete</button>
+        <button type="button" id="sel-clear" class="btn btn-outline btn-sm">Clear</button>
+    </div>
 
     <div id="upload-progress" class="upload-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100">
         <div class="upload-progress-track"><div class="upload-progress-bar"></div></div>
@@ -64,9 +74,11 @@
 <div class="main-content">
     <div class="file-list-container">
         <div class="file-list-header">
-            <div class="col-name">Name</div>
-            <div class="col-type">Type</div>
-            <div class="col-size">Size</div>
+            <div class="col-check"><input type="checkbox" id="select-all" title="Select all" aria-label="Select all"></div>
+            <div class="col-name sortable" data-sort="name">Name<span class="sort-ind"></span></div>
+            <div class="col-type sortable" data-sort="type">Type<span class="sort-ind"></span></div>
+            <div class="col-size sortable" data-sort="size">Size<span class="sort-ind"></span></div>
+            <div class="col-mtime sortable" data-sort="mtime">Modified<span class="sort-ind"></span></div>
         </div>
         <div class="file-list-body" id="file-list-body"></div>
     </div>
@@ -74,6 +86,9 @@
 
 <div id="context-menu" class="context-menu">
     <ul>
+        <li id="open-option">Open</li>
+        <li id="newtab-option">Open in new tab</li>
+        <li id="newwin-option">Open in new window</li>
         <li id="download-option">Download</li>
         <li id="rename-option">Rename</li>
         <li id="edit-option">Edit</li>
@@ -99,6 +114,86 @@
         </div>
     </div>
 </div>
+
+<!-- generic dialog: แทน alert / confirm / prompt -->
+<div id="dialog" class="modal dialog-modal" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
+    <div class="modal-content dialog-content">
+        <div class="modal-header">
+            <h3 id="dialog-title"></h3>
+        </div>
+        <div class="modal-body">
+            <div id="dialog-message" class="dialog-message"></div>
+            <input type="text" id="dialog-input" autocomplete="off" spellcheck="false">
+        </div>
+        <div class="modal-footer">
+            <button type="button" id="dialog-cancel" class="btn btn-outline">Cancel</button>
+            <button type="button" id="dialog-ok" class="btn btn-primary">OK</button>
+        </div>
+    </div>
+</div>
+
+<div id="image-modal" class="image-modal" role="dialog" aria-modal="true" aria-label="Image viewer">
+    <div class="iv-bar">
+        <div class="iv-title"><span id="iv-name"></span><small id="iv-info"></small></div>
+        <div class="iv-actions">
+            <button type="button" id="iv-fit" class="iv-btn" title="Fit to window (0)">Fit</button>
+            <button type="button" id="iv-100" class="iv-btn" title="Actual size (1)">100%</button>
+            <button type="button" id="iv-download" class="iv-btn" title="Download">Download</button>
+            <button type="button" id="iv-close" class="iv-btn" title="Close (Esc)">&times;</button>
+        </div>
+    </div>
+    <div id="iv-stage" class="iv-stage">
+        <img id="iv-img" alt="" draggable="false">
+        <div id="iv-error" class="iv-error"></div>
+    </div>
+    <button type="button" id="iv-prev" class="iv-nav iv-prev" aria-label="Previous image">&#8249;</button>
+    <button type="button" id="iv-next" class="iv-nav iv-next" aria-label="Next image">&#8250;</button>
+</div>
+
+<div id="db-modal" class="db-modal" role="dialog" aria-modal="true" aria-label="Database viewer">
+    <div class="db-bar">
+        <div class="db-title"><strong id="db-name"></strong><small id="db-meta"></small></div>
+        <div class="db-actions">
+            <span class="db-badge" title="Opened read-only: nothing here can change the file">Read-only</span>
+            <button type="button" id="db-download" class="db-btn">Download file</button>
+            <button type="button" id="db-close" class="db-btn" title="Close (Esc)">&times;</button>
+        </div>
+    </div>
+    <div class="db-body">
+        <aside class="db-side">
+            <input type="search" id="db-table-filter" placeholder="Filter tables" autocomplete="off" spellcheck="false">
+            <ul id="db-tables"></ul>
+        </aside>
+        <section class="db-main">
+            <div class="db-tabs" role="tablist">
+                <button type="button" class="db-tab active" data-tab="data">Data</button>
+                <button type="button" class="db-tab" data-tab="structure">Structure</button>
+                <button type="button" class="db-tab" data-tab="sql">SQL</button>
+                <span id="db-status" class="db-status"></span>
+            </div>
+            <div class="db-pane active" id="db-pane-data">
+                <div class="db-toolbar">
+                    <input type="search" id="db-search" placeholder="Search all columns" autocomplete="off" spellcheck="false">
+                    <button type="button" id="db-refresh" class="btn btn-outline btn-sm">Refresh</button>
+                </div>
+                <div id="db-grid" class="db-grid"></div>
+            </div>
+            <div class="db-pane" id="db-pane-structure">
+                <div id="db-structure"></div>
+            </div>
+            <div class="db-pane" id="db-pane-sql">
+                <textarea id="db-sql" spellcheck="false" placeholder="SELECT * FROM ... (read-only; one statement)"></textarea>
+                <div class="db-toolbar">
+                    <button type="button" id="db-run" class="btn btn-primary btn-sm">Run (Ctrl+Enter)</button>
+                    <span id="db-sql-msg"></span>
+                </div>
+                <div id="db-result" class="db-grid"></div>
+            </div>
+        </section>
+    </div>
+</div>
+
+<div id="toast-container" aria-live="polite"></div>
 
 <script src="/static/jquery-3.6.0.min.js"></script>
 <script src="/static/script.js"></script>

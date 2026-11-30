@@ -1,0 +1,478 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>IO Controller Dashboard</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --border: #334155;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --on: #22c55e;
+      --off: #475569;
+      --wait: #f59e0b;
+      --trip: #ef4444;
+      --high: #38bdf8;
+      --low: #a855f7;
+    }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 20px;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-bottom: 20px;
+    }
+    h1 { margin: 0; font-size: 1.4rem; }
+    h2 { margin: 0 0 12px; font-size: 1.05rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+    .conn {
+      font-size: 0.85rem;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: #14532d;
+      color: #86efac;
+    }
+    .conn.offline { background: #7f1d1d; color: #fca5a5; }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+      gap: 20px;
+      margin-bottom: 20px;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 0.92rem; }
+    th, td { padding: 10px 8px; text-align: left; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { color: var(--muted); font-weight: 600; font-size: 0.8rem; text-transform: uppercase; }
+    .pin { color: var(--muted); font-size: 0.8rem; font-family: ui-monospace, monospace; }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-weight: 700;
+      font-size: 0.78rem;
+      letter-spacing: 0.03em;
+    }
+    .state-cell { display: flex; flex-wrap: wrap; gap: 4px; }
+    .state-on { background: rgba(34, 197, 94, 0.2); color: #86efac; border: 1px solid var(--on); }
+    .state-off { background: rgba(71, 85, 105, 0.3); color: #cbd5e1; border: 1px solid var(--off); }
+    .state-wait { background: rgba(245, 158, 11, 0.2); color: #fde68a; border: 1px solid var(--wait); }
+    .state-trip { background: rgba(239, 68, 68, 0.2); color: #fca5a5; border: 1px solid var(--trip); }
+    .level-high { background: rgba(56, 189, 248, 0.18); color: #7dd3fc; }
+    .level-low { background: rgba(168, 85, 247, 0.18); color: #d8b4fe; }
+    .meta { margin-top: 4px; font-size: 0.78rem; color: var(--muted); }
+    .meta.warn { color: #fde68a; }
+    .meta.err { color: #fca5a5; }
+    .actions { display: flex; flex-wrap: wrap; gap: 6px; }
+    button {
+      border: 1px solid var(--border);
+      background: #0f172a;
+      color: var(--text);
+      padding: 5px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 0.82rem;
+      font-weight: 600;
+    }
+    button:hover { background: #334155; }
+    button.btn-on { border-color: var(--on); color: #86efac; }
+    button.btn-off { border-color: var(--off); }
+    button.btn-cancel { border-color: var(--wait); color: #fde68a; background: rgba(245, 158, 11, 0.15); }
+    .log-list {
+      max-height: 220px;
+      overflow-y: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.82rem;
+    }
+    .log-row {
+      display: grid;
+      grid-template-columns: 90px 1fr 70px 70px 80px;
+      gap: 8px;
+      padding: 5px 4px;
+      border-bottom: 1px solid rgba(51, 65, 85, 0.5);
+    }
+    .toast {
+      position: fixed;
+      right: 20px;
+      bottom: 20px;
+      background: #7f1d1d;
+      color: #fecaca;
+      border: 1px solid var(--trip);
+      padding: 10px 14px;
+      border-radius: 8px;
+      display: none;
+      font-size: 0.88rem;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1 id="page-title">Raspberry Pi IO Controller</h1>
+    <span id="conn-badge" class="conn offline">Connecting...</span>
+  </header>
+
+  <div class="grid">
+    <section class="card">
+      <h2>Outputs</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Device</th>
+            <th>State</th>
+            <th>Level</th>
+            <th>Controls</th>
+          </tr>
+        </thead>
+        <tbody id="outputs-body"></tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>Inputs</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Device</th>
+            <th>State</th>
+            <th>Level</th>
+          </tr>
+        </thead>
+        <tbody id="inputs-body"></tbody>
+      </table>
+    </section>
+  </div>
+
+  <section class="card">
+    <h2>Recent Events</h2>
+    <div id="events-log" class="log-list"></div>
+  </section>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    const outputRows = new Map();
+    const inputRows = new Map();
+    let lastOutputKey = "";
+    let lastInputKey = "";
+    let lastEventsKey = "";
+
+    function showToast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.style.display = "block";
+      clearTimeout(el._timer);
+      el._timer = setTimeout(() => { el.style.display = "none"; }, 3000);
+    }
+
+    async function sendAction(name, action) {
+      try {
+        const url = `/api/output/${encodeURIComponent(name)}/${encodeURIComponent(action)}`;
+        const res = await fetch(url, { method: "POST" });
+        const data = await res.json();
+        if (!res.ok || !data.ok) {
+          showToast(data.error || `Action failed (${res.status})`);
+          return;
+        }
+        if (data.snapshot) renderSnapshot(data.snapshot);
+      } catch (err) {
+        showToast(`Request error: ${err.message}`);
+      }
+    }
+
+    function formatSeconds(sec) {
+      if (sec === null || sec === undefined) return "blocked";
+      return `${Number(sec).toFixed(2)}s`;
+    }
+
+    function el(tag, className, text) {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      if (text !== undefined) node.textContent = text;
+      return node;
+    }
+
+    function createOutputRow(d) {
+      const tr = document.createElement("tr");
+      tr.dataset.device = d.name;
+
+      // Col 1: Device info + dynamic meta
+      const tdInfo = document.createElement("td");
+      const titleDiv = document.createElement("div");
+      const strong = el("strong", "", d.name);
+      titleDiv.appendChild(strong);
+      const pinEl = el("div", "pin", "");
+      const metaBox = document.createElement("div");
+      tdInfo.append(titleDiv, pinEl, metaBox);
+
+      // Col 2: State + Tripped badge
+      const tdState = document.createElement("td");
+      const stateWrap = el("div", "state-cell");
+      const stateBadge = el("span", "badge");
+      const tripBadge = el("span", "badge state-trip", "TRIPPED");
+      tripBadge.hidden = true;
+      stateWrap.append(stateBadge, tripBadge);
+      tdState.appendChild(stateWrap);
+
+      // Col 3: Level badge
+      const tdLevel = document.createElement("td");
+      const levelBadge = el("span", "badge");
+      tdLevel.appendChild(levelBadge);
+
+      // Col 4: Persistent buttons (never destroyed during SSE ticks)
+      const tdCtrl = document.createElement("td");
+      const actions = el("div", "actions");
+      const btnOn = el("button", "btn-on", "ON");
+      btnOn.type = "button";
+      btnOn.dataset.action = "on";
+
+      const btnOff = el("button", "btn-off", "OFF");
+      btnOff.type = "button";
+      btnOff.dataset.action = "off";
+
+      const btnToggle = el("button", "", "Toggle");
+      btnToggle.type = "button";
+      btnToggle.dataset.action = "toggle";
+
+      const btnCancel = el("button", "btn-cancel", "Cancel");
+      btnCancel.type = "button";
+      btnCancel.dataset.action = "cancel";
+      btnCancel.hidden = true;
+
+      actions.append(btnOn, btnOff, btnToggle, btnCancel);
+      tdCtrl.appendChild(actions);
+
+      tr.append(tdInfo, tdState, tdLevel, tdCtrl);
+      return { tr, pinEl, metaBox, stateBadge, tripBadge, levelBadge, btnCancel, lastMetaSig: "" };
+    }
+
+    function updateOutputRow(row, d) {
+      row.pinEl.textContent = `GPIO${d.pin} · Active ${d.active_level}`;
+
+      if (d.pending) {
+        row.stateBadge.className = "badge state-wait";
+        row.stateBadge.textContent = "WAITING";
+      } else if (d.is_on) {
+        row.stateBadge.className = "badge state-on";
+        row.stateBadge.textContent = "ON";
+      } else {
+        row.stateBadge.className = "badge state-off";
+        row.stateBadge.textContent = "OFF";
+      }
+
+      const tripped = Array.isArray(d.tripped_by) && d.tripped_by.length > 0;
+      row.tripBadge.hidden = d.pending || !tripped;
+
+      row.levelBadge.className = `badge ${d.level === "HIGH" ? "level-high" : "level-low"}`;
+      row.levelBadge.textContent = d.level;
+
+      row.btnCancel.hidden = !d.pending;
+
+      // Update status details only when text actually changes
+      const metaItems = [];
+      if (d.pending) {
+        const readyTxt = d.ready_in === null
+          ? "waiting for condition"
+          : `ready in ${formatSeconds(d.ready_in)}`;
+        const expTxt = d.expires_in !== null && d.expires_in !== undefined
+          ? ` · timeout ${formatSeconds(d.expires_in)}`
+          : "";
+        metaItems.push(["meta warn", readyTxt + expTxt]);
+        if (Array.isArray(d.reasons) && d.reasons.length) {
+          metaItems.push(["meta warn", d.reasons.join("; ")]);
+        }
+      }
+      if (tripped) {
+        metaItems.push(["meta err", `Tripped: ${d.tripped_by.join(", ")}`]);
+      }
+      if (Array.isArray(d.exclusive_with) && d.exclusive_with.length) {
+        metaItems.push(["meta", `Exclusive: ${d.exclusive_with.join(", ")}`]);
+      }
+
+      const sig = JSON.stringify(metaItems);
+      if (sig !== row.lastMetaSig) {
+        row.lastMetaSig = sig;
+        row.metaBox.replaceChildren(
+          ...metaItems.map(([cls, text]) => el("div", cls, text))
+        );
+      }
+    }
+
+    function renderOutputs(outputs) {
+      const tbody = document.getElementById("outputs-body");
+      const key = outputs.map((d) => d.name).join("\0");
+
+      if (key !== lastOutputKey) {
+        lastOutputKey = key;
+        outputRows.clear();
+        if (!outputs.length) {
+          const tr = document.createElement("tr");
+          const td = el("td", "pin", "No outputs registered");
+          td.colSpan = 4;
+          tr.appendChild(td);
+          tbody.replaceChildren(tr);
+          return;
+        }
+        const frag = document.createDocumentFragment();
+        for (const d of outputs) {
+          const row = createOutputRow(d);
+          outputRows.set(d.name, row);
+          frag.appendChild(row.tr);
+        }
+        tbody.replaceChildren(frag);
+      }
+
+      for (const d of outputs) {
+        const row = outputRows.get(d.name);
+        if (row) updateOutputRow(row, d);
+      }
+    }
+
+    function createInputRow(d) {
+      const tr = document.createElement("tr");
+
+      const tdInfo = document.createElement("td");
+      const titleDiv = document.createElement("div");
+      titleDiv.appendChild(el("strong", "", d.name));
+      const pinEl = el("div", "pin", "");
+      tdInfo.append(titleDiv, pinEl);
+
+      const tdState = document.createElement("td");
+      const stateBadge = el("span", "badge");
+      tdState.appendChild(stateBadge);
+
+      const tdLevel = document.createElement("td");
+      const levelBadge = el("span", "badge");
+      tdLevel.appendChild(levelBadge);
+
+      tr.append(tdInfo, tdState, tdLevel);
+      return { tr, pinEl, stateBadge, levelBadge };
+    }
+
+    function renderInputs(inputs) {
+      const tbody = document.getElementById("inputs-body");
+      const key = inputs.map((d) => d.name).join("\0");
+
+      if (key !== lastInputKey) {
+        lastInputKey = key;
+        inputRows.clear();
+        if (!inputs.length) {
+          const tr = document.createElement("tr");
+          const td = el("td", "pin", "No inputs registered");
+          td.colSpan = 3;
+          tr.appendChild(td);
+          tbody.replaceChildren(tr);
+          return;
+        }
+        const frag = document.createDocumentFragment();
+        for (const d of inputs) {
+          const row = createInputRow(d);
+          inputRows.set(d.name, row);
+          frag.appendChild(row.tr);
+        }
+        tbody.replaceChildren(frag);
+      }
+
+      for (const d of inputs) {
+        const row = inputRows.get(d.name);
+        if (!row) continue;
+        row.pinEl.textContent = `GPIO${d.pin} · Active ${d.active_level}`;
+        row.stateBadge.className = `badge ${d.is_on ? "state-on" : "state-off"}`;
+        row.stateBadge.textContent = d.is_on ? "ON" : "OFF";
+        row.levelBadge.className = `badge ${d.level === "HIGH" ? "level-high" : "level-low"}`;
+        row.levelBadge.textContent = d.level;
+      }
+    }
+
+    function renderEvents(events) {
+      const box = document.getElementById("events-log");
+      const list = events || [];
+      const last = list.length ? list[list.length - 1] : null;
+      const key = last
+        ? `${list.length}:${last.timestamp}:${last.name}:${last.event_type}`
+        : "empty";
+      if (key === lastEventsKey) return;
+      lastEventsKey = key;
+
+      if (!list.length) {
+        box.replaceChildren(el("div", "pin", "No events yet"));
+        return;
+      }
+
+      const frag = document.createDocumentFragment();
+      for (let i = list.length - 1; i >= 0; i--) {
+        const ev = list[i];
+        const row = el("div", "log-row");
+        row.append(
+          el("span", "pin", `${Number(ev.timestamp).toFixed(2)}s`),
+          el("span", "", ev.name),
+          el("span", "", (ev.event_type || "").toUpperCase()),
+          el("span", "", ev.level || "-"),
+          el("span", "pin", ev.edge || "-")
+        );
+        frag.appendChild(row);
+      }
+      box.replaceChildren(frag);
+    }
+
+    function renderSnapshot(snap) {
+      if (snap.title) {
+        document.getElementById("page-title").textContent = snap.title;
+        document.title = snap.title;
+      }
+      const devices = snap.devices || [];
+      renderOutputs(devices.filter((d) => d.kind === "output"));
+      renderInputs(devices.filter((d) => d.kind === "input"));
+      renderEvents(snap.recent_events || []);
+    }
+
+    document.getElementById("outputs-body").addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-action]");
+      if (!btn) return;
+      const tr = btn.closest("tr");
+      if (!tr || !tr.dataset.device) return;
+      sendAction(tr.dataset.device, btn.dataset.action);
+    });
+
+    function connectSSE() {
+      const badge = document.getElementById("conn-badge");
+      const source = new EventSource("/api/events");
+
+      source.addEventListener("open", () => {
+        badge.textContent = "Live (SSE)";
+        badge.classList.remove("offline");
+      });
+
+      source.addEventListener("snapshot", (e) => {
+        try {
+          renderSnapshot(JSON.parse(e.data));
+        } catch (err) {
+          console.error("Failed to parse snapshot", err);
+        }
+      });
+
+      source.addEventListener("error", () => {
+        badge.textContent = "Reconnecting...";
+        badge.classList.add("offline");
+      });
+    }
+
+    connectSSE();
+  </script>
+</body>
+</html>

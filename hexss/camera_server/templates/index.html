@@ -9,53 +9,297 @@
     <script src="https://cdn.jsdelivr.net/npm/rete@1.4.5/build/rete.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/rete-vue-render-plugin@0.2.1/build/vue-render-plugin.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/rete-connection-plugin@0.9.0/build/connection-plugin.min.js"></script>
-    <link rel="stylesheet" href="/static/css/style.css">
+    <link rel="stylesheet" href="/static/css/style.css?v=5">
 </head>
 <body>
 
 <div class="header">
-    <h2>📷 Camera Server Manager</h2>
+    <div class="header-left">
+        <h2>📷 Camera Server Manager</h2>
+        <div class="nav-tabs">
+            <button class="tab-btn active" data-tab="flows" onclick="App.switchTab('flows')">Flows</button>
+            <button class="tab-btn" data-tab="cameras" onclick="App.switchTab('cameras')">Cameras</button>
+            <button class="tab-btn" data-tab="api" onclick="App.switchTab('api')">API</button>
+        </div>
+    </div>
     <div class="profile-section">
-        <label><b>Profile:</b></label>
-        <select id="profile-select" class="modern-select" onchange="switchProfile(this.value)"></select>
-        <button class="btn-primary" onclick="createNewProfile()">+ New Profile</button>
+        <span id="save-status" class="save-badge saved">Saved</span>
+        <label for="profile-select"><b>Profile:</b></label>
+        <select id="profile-select" class="modern-select" onchange="App.profiles.switchProfile(this.value)"></select>
+        <button class="btn-primary" onclick="App.profiles.createNewProfile()" title="Create new profile">+ New</button>
+        <button class="btn-secondary" onclick="App.profiles.renameCurrentProfile()" title="Rename profile">Rename</button>
+        <button class="btn-secondary" onclick="App.profiles.duplicateCurrentProfile()" title="Duplicate profile">Copy</button>
+        <button class="btn-secondary" onclick="App.profiles.exportCurrentProfile()" title="Export JSON">Export</button>
+        <button class="btn-secondary" onclick="App.profiles.triggerImport()" title="Import JSON">Import</button>
+        <input type="file" id="profile-import-input" accept=".json,application/json" style="display:none;" onchange="App.profiles.handleImportFile(event)">
+        <button id="btn-set-startup" class="btn-secondary" onclick="App.profiles.setAsStartup()">Set Startup</button>
+        <button class="btn-secondary" onclick="App.profiles.testStartup()" title="Run Start & Run-on-startup triggers now">Test Startup</button>
+        <button class="btn-danger-outline" onclick="App.profiles.deleteCurrentProfile()" title="Delete profile">Del</button>
     </div>
 </div>
 
-<div class="container">
+<!-- TAB 1: FLOWS -->
+<div id="view-flows" class="container tab-view active">
     <div class="sidebar-left">
-        <div id="camera-palette">
-            <h3>Cameras</h3>
+        <div class="palette-section">
+            <div class="section-title-row">
+                <h3>Cameras</h3>
+                <button class="btn-mini" onclick="App.camerasPanel.rescan()">Rescan</button>
+            </div>
+            <div id="camera-palette"></div>
         </div>
-        <div>
-            <h3>Properties</h3>
-            <div class="drag-item prop" draggable="true" data-type="Prop" data-name="CAP_PROP_FRAME_HEIGHT">CAP_PROP_FRAME_HEIGHT</div>
-            <div class="drag-item prop" draggable="true" data-type="Prop" data-name="CAP_PROP_FRAME_WIDTH">CAP_PROP_FRAME_WIDTH</div>
-            <div class="drag-item prop" draggable="true" data-type="Prop" data-name="CAP_PROP_AUTO_EXPOSURE">CAP_PROP_AUTO_EXPOSURE</div>
-            <div class="drag-item prop" draggable="true" data-type="Prop" data-name="CAP_PROP_EXPOSURE">CAP_PROP_EXPOSURE</div>
-        </div>
-        <div>
-            <h3>Functions</h3>
-            <div class="drag-item func" draggable="true" data-type="Read">Read Frame</div>
-            <div class="drag-item func" draggable="true" data-type="Delay">Delay (ms)</div>
-        </div>
-        <div>
+
+        <div class="palette-section">
             <h3>Triggers</h3>
-            <div class="drag-item trigger" draggable="true" data-type="Start">Start</div>
             <div class="drag-item trigger" draggable="true" data-type="Trigger">Trigger</div>
         </div>
+
+        <div class="palette-section">
+            <h3>Functions</h3>
+            <div class="drag-item prop" draggable="true" data-type="Set Resolution">Set Resolution</div>
+            <div class="drag-item func" draggable="true" data-type="Read">Read Frame</div>
+            <div class="drag-item func" draggable="true" data-type="Delay">Delay (ms)</div>
+            <div class="drag-item func merge" draggable="true" data-type="Merge Mertens">Merge Mertens</div>
+        </div>
+
+        <div class="palette-section">
+            <h3>Properties</h3>
+            <input type="text" id="prop-search" class="sidebar-search" placeholder="Filter CAP_PROP_..." oninput="App.filterProperties(this.value)">
+            <div id="prop-palette">
+                <div class="drag-item prop" draggable="true" data-type="Prop" data-name="CAP_PROP_FRAME_WIDTH">CAP_PROP_FRAME_WIDTH</div>
+                <div class="drag-item prop" draggable="true" data-type="Prop" data-name="CAP_PROP_FRAME_HEIGHT">CAP_PROP_FRAME_HEIGHT</div>
+                <div class="drag-item prop" draggable="true" data-type="Prop" data-name="CAP_PROP_FOURCC">CAP_PROP_FOURCC</div>
+                <div class="drag-item prop" draggable="true" data-type="Prop" data-name="CAP_PROP_FPS">CAP_PROP_FPS</div>
+                <div class="drag-item prop" draggable="true" data-type="Prop" data-name="CAP_PROP_AUTO_EXPOSURE">CAP_PROP_AUTO_EXPOSURE</div>
+                <div class="drag-item prop" draggable="true" data-type="Prop" data-name="CAP_PROP_EXPOSURE">CAP_PROP_EXPOSURE</div>
+                <div class="drag-item prop" draggable="true" data-type="Prop" data-name="CAP_PROP_BRIGHTNESS">CAP_PROP_BRIGHTNESS</div>
+                <div class="drag-item prop" draggable="true" data-type="Prop" data-name="CAP_PROP_CONTRAST">CAP_PROP_CONTRAST</div>
+                <div class="drag-item prop" draggable="true" data-type="Prop" data-name="CAP_PROP_SATURATION">CAP_PROP_SATURATION</div>
+                <div class="drag-item prop" draggable="true" data-type="Prop" data-name="CAP_PROP_GAIN">CAP_PROP_GAIN</div>
+                <div class="drag-item prop" draggable="true" data-type="Prop" data-name="CAP_PROP_AUTOFOCUS">CAP_PROP_AUTOFOCUS</div>
+                <div class="drag-item prop" draggable="true" data-type="Prop" data-name="CAP_PROP_FOCUS">CAP_PROP_FOCUS</div>
+                <div class="drag-item prop" draggable="true" data-type="Prop" data-name="CAP_PROP_ZOOM">CAP_PROP_ZOOM</div>
+                <div class="drag-item prop" draggable="true" data-type="Prop" data-name="CAP_PROP_AUTO_WB">CAP_PROP_AUTO_WB</div>
+                <div class="drag-item prop" draggable="true" data-type="Prop" data-name="CAP_PROP_WB_TEMPERATURE">CAP_PROP_WB_TEMPERATURE</div>
+                <div class="drag-item prop" draggable="true" data-type="Prop" data-name="CAP_PROP_BUFFERSIZE">CAP_PROP_BUFFERSIZE</div>
+            </div>
+        </div>
     </div>
 
-    <div id="rete"></div>
+    <div class="canvas-stage">
+        <div id="migration-banner" class="migration-banner" style="display:none;">
+            <span>Legacy Start + Prop settings detected. Copy resolution/format settings into Cameras config?</span>
+            <button class="btn-mini btn-success" onclick="App.profiles.migrateStartSettingsToCameras()">Migrate to Cameras</button>
+        </div>
+
+        <div class="canvas-toolbar">
+            <button class="btn-mini" onclick="App.canvasTools.undo()" title="Undo (Ctrl+Z)">↶ Undo</button>
+            <button class="btn-mini" onclick="App.canvasTools.redo()" title="Redo (Ctrl+Y)">↷ Redo</button>
+            <button class="btn-mini" onclick="App.canvasTools.autoArrange()" title="Auto arrange nodes">⊞ Arrange</button>
+            <button class="btn-mini" onclick="App.canvasTools.zoomToFit()" title="Zoom to fit">⛶ Fit</button>
+            <button id="btn-dim-cam-wires" class="btn-mini" onclick="App.canvasTools.toggleCamWires()" title="Dim green Camera wires">👁 Cam Wires</button>
+            <button class="btn-mini" onclick="App.canvasTools.deleteSelected()" title="Delete selected (Del)">🗑 Delete</button>
+            <span class="toolbar-tip">Drag wire to bend · Double-click dot to remove</span>
+        </div>
+
+        <div id="rete"></div>
+    </div>
 
     <div class="sidebar-right" id="output-panel">
-        <div class="output-header">
-            <h3>Outputs</h3>
+        <!-- Live Preview -->
+        <div class="panel-card">
+            <div class="panel-header">
+                <h3>Live Preview</h3>
+                <button id="preview-toggle-btn" class="btn-mini btn-success" onclick="App.preview.toggle()">▶ Live</button>
+            </div>
+            <div class="preview-controls">
+                <select id="preview-cam-select" class="compact-select" onchange="App.preview.onConfigChange()"></select>
+                <select id="preview-quality-select" class="compact-select" onchange="App.preview.onConfigChange()">
+                    <option value="low">Low (320p · 10fps)</option>
+                    <option value="med" selected>Med (640p · 15fps)</option>
+                    <option value="high">High (1280p · 30fps)</option>
+                </select>
+            </div>
+            <div class="preview-box">
+                <img id="live-preview-img" class="preview-img" alt="Live Preview" style="display:none;">
+                <div id="live-preview-placeholder" class="preview-placeholder">Click ▶ Live to start preview</div>
+            </div>
+            <div id="preview-stats" class="preview-stats">Disconnected</div>
+            <div id="preview-mismatch" class="mismatch-badge" style="display:none;"></div>
         </div>
-        <div id="image-results"></div>
+
+        <!-- Outputs -->
+        <div class="panel-card">
+            <div class="panel-header">
+                <h3>Outputs</h3>
+                <div class="panel-header-actions">
+                    <span class="hint-text">Click for full res</span>
+                    <button class="btn-mini" onclick="App.log.clearOutputs()" title="Clear all outputs on server">Clear</button>
+                </div>
+            </div>
+            <div id="image-results">
+                <div class="empty-hint">Run a trigger with Read node to view images</div>
+            </div>
+        </div>
+
+        <!-- Execution Log -->
+        <div class="panel-card">
+            <div class="panel-header">
+                <h3>Execution Log</h3>
+                <button class="btn-mini" onclick="App.log.clearExecutionLog()">Clear</button>
+            </div>
+            <div id="execution-log" class="log-list">
+                <div class="empty-hint">No runs yet</div>
+            </div>
+        </div>
     </div>
 </div>
 
-<script src="/static/js/main.js"></script>
+<!-- TAB 2: CAMERAS -->
+<div id="view-cameras" class="container tab-view">
+    <div class="sidebar-left">
+        <div class="section-title-row">
+            <h3>Detected Cameras</h3>
+            <button class="btn-mini" onclick="App.camerasPanel.rescan()">Rescan</button>
+        </div>
+        <div id="cameras-tab-list" class="cam-list"></div>
+    </div>
+
+    <div class="cameras-main">
+        <div class="form-card" id="camera-settings-card">
+            <div class="form-card-header">
+                <div>
+                    <h3 id="cam-form-title">Select a Camera</h3>
+                    <div id="cam-form-path" class="sub-text"></div>
+                </div>
+                <div class="header-actions-row">
+                    <label class="inline-check" title="Automatically connect and apply these settings when the profile starts">
+                        <input type="checkbox" id="cam-auto-connect" onchange="App.camerasPanel.syncFormToProfile()"> Auto-connect on startup
+                    </label>
+                    <button id="cam-form-connect-btn" class="btn-primary" onclick="App.camerasPanel.toggleConnect()">Connect</button>
+                </div>
+            </div>
+
+            <div class="form-grid">
+                <div class="form-field">
+                    <label>Resolution Preset</label>
+                    <select id="cam-preset" class="form-input" onchange="App.camerasPanel.onPresetChange(this.value)">
+                        <option value="320x240">320 × 240</option>
+                        <option value="640x480">640 × 480</option>
+                        <option value="1280x720">1280 × 720 (HD)</option>
+                        <option value="1920x1080" selected>1920 × 1080 (Full HD)</option>
+                        <option value="2560x1440">2560 × 1440 (2K)</option>
+                        <option value="3840x2160">3840 × 2160 (4K)</option>
+                        <option value="custom">Custom</option>
+                    </select>
+                </div>
+                <div class="form-field">
+                    <label>Format (FOURCC)</label>
+                    <select id="cam-fourcc" class="form-input" onchange="App.camerasPanel.syncFormToProfile()">
+                        <option value="MJPG">MJPG (Recommended for Linux 1080p)</option>
+                        <option value="YUYV">YUYV</option>
+                        <option value="">Default / Unchanged</option>
+                    </select>
+                </div>
+                <div class="form-field">
+                    <label>Width</label>
+                    <input type="number" id="cam-width" class="form-input" value="1920" min="1" onchange="App.camerasPanel.syncFormToProfile()">
+                </div>
+                <div class="form-field">
+                    <label>Height</label>
+                    <input type="number" id="cam-height" class="form-input" value="1080" min="1" onchange="App.camerasPanel.syncFormToProfile()">
+                </div>
+                <div class="form-field">
+                    <label>FPS (optional)</label>
+                    <input type="number" id="cam-fps" class="form-input" placeholder="e.g. 30" min="1" step="any" onchange="App.camerasPanel.syncFormToProfile()">
+                </div>
+            </div>
+
+            <div class="form-grid" style="margin-top: 12px;">
+                <div class="form-field">
+                    <label>Auto Exposure (CAP_PROP_AUTO_EXPOSURE)</label>
+                    <input type="number" step="any" id="cam-auto-exposure" class="form-input" placeholder="Unchanged (Linux: 1/3, Win: 0.25/0.75)" onchange="App.camerasPanel.syncFormToProfile()">
+                </div>
+                <div class="form-field">
+                    <label>Exposure (CAP_PROP_EXPOSURE)</label>
+                    <input type="number" step="any" id="cam-exposure-val" class="form-input" placeholder="Unchanged" onchange="App.camerasPanel.syncFormToProfile()">
+                </div>
+            </div>
+
+            <details class="extra-props-accordion">
+                <summary>Additional Camera Properties (Brightness, Gain, Focus, WB, Buffer...)</summary>
+                <div id="cam-extra-props-grid" class="form-grid" style="margin-top: 10px;"></div>
+            </details>
+
+            <div class="form-actions">
+                <button class="btn-primary" onclick="App.camerasPanel.applySettings(false)">Apply &amp; Save</button>
+                <button class="btn-secondary-dark" onclick="App.camerasPanel.applySettings(true)" title="Disconnect and reconnect camera with these settings (most reliable on V4L2)">Apply (Reconnect)</button>
+                <button class="btn-secondary-dark" onclick="App.camerasPanel.refreshCurrentState()">Read Current</button>
+                <button class="btn-secondary-dark" onclick="App.camerasPanel.probeResolutions()">Probe Resolutions</button>
+            </div>
+            <div id="cam-apply-result" class="apply-result" style="display:none;"></div>
+            <div id="cam-probe-results" class="probe-box" style="display:none;"></div>
+
+            <hr class="divider">
+
+            <h4 class="sub-heading">Quick Set Individual Property</h4>
+            <div id="os-exposure-hint" class="hint-box"></div>
+            <div class="inline-prop-form">
+                <select id="cam-single-prop-name" class="form-input"></select>
+                <input type="text" id="cam-single-prop-val" class="form-input" placeholder="Value (e.g. -6 or MJPG)">
+                <button class="btn-primary" onclick="App.camerasPanel.applySingleProp()">Set Prop</button>
+            </div>
+        </div>
+    </div>
+
+    <div class="sidebar-right cameras-preview-col">
+        <div class="panel-card">
+            <div class="panel-header">
+                <h3>Camera Preview</h3>
+                <button id="cam-tab-preview-btn" class="btn-mini btn-success" onclick="App.camerasPanel.togglePreview()">▶ Live</button>
+            </div>
+            <div class="preview-box large">
+                <img id="cam-tab-preview-img" class="preview-img" alt="Camera Preview" style="display:none;">
+                <div id="cam-tab-preview-placeholder" class="preview-placeholder">Connect camera and click ▶ Live</div>
+            </div>
+            <div id="cam-tab-stats" class="preview-stats">Disconnected</div>
+            <div id="cam-tab-mismatch" class="mismatch-badge" style="display:none;"></div>
+        </div>
+    </div>
+</div>
+
+<!-- TAB 3: API -->
+<div id="view-api" class="container tab-view">
+    <div class="api-wrapper">
+        <div class="api-header-row">
+            <div>
+                <h3>API Endpoints — Profile: <span id="api-profile-name">default</span></h3>
+                <p class="sub-text">Copy ready-to-use URLs or curl commands for external scripts.</p>
+            </div>
+            <button class="btn-primary" onclick="App.apiPanel.render()">Refresh</button>
+        </div>
+        <div id="api-content" class="api-grid"></div>
+    </div>
+</div>
+
+<div id="toast-container"></div>
+
+<script src="/static/js/state.js"></script>
+<script src="/static/js/api.js"></script>
+<script src="/static/js/nodes/trigger.js"></script>
+<script src="/static/js/nodes/set_property.js"></script>
+<script src="/static/js/nodes/set_resolution.js"></script>
+<script src="/static/js/nodes/delay.js"></script>
+<script src="/static/js/nodes/read.js"></script>
+<script src="/static/js/nodes/merge_mertens.js"></script>
+<script src="/static/js/nodes/reroute.js"></script>
+<script src="/static/js/nodes/legacy.js"></script>
+<script src="/static/js/ui/log.js?v=3"></script>
+<script src="/static/js/ui/preview.js?v=3"></script>
+<script src="/static/js/ui/cameras_panel.js?v=3"></script>
+<script src="/static/js/ui/profiles.js?v=3"></script>
+<script src="/static/js/ui/api_panel.js?v=3"></script>
+<script src="/static/js/ui/wires.js?v=5"></script>
+<script src="/static/js/main.js?v=5"></script>
 </body>
 </html>

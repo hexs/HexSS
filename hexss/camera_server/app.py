@@ -1,13 +1,13 @@
-import sys
-import subprocess
-import platform
-import base64
 import json
 import os
-import time
+import platform
+import queue
+import subprocess
+import sys
 import threading
-import urllib.request
+import time
 import urllib.error
+import urllib.request
 from typing import Optional
 
 import hexss
@@ -17,128 +17,37 @@ from hexss.pyconfig import Config
 
 hexss.check_packages('numpy', 'opencv-python', 'Flask', auto_install=True, venv_only=False)
 
-import cv2
-from flask import Flask, request, jsonify, render_template, Response
+from flask import Flask, Response, jsonify, render_template, request
 
+from . import runtime
+from .executor import execute_startup
+from .profiles import load_server_state
+from .routes import register_blueprints
+from .routes.common import error_response
 
-def get_backend_api(os_name):
-    if os_name == 'Windows':
-        return cv2.CAP_DSHOW
-    elif os_name == 'Linux':
-        return cv2.CAP_V4L2
-    elif os_name == 'Darwin':
-        return cv2.CAP_AVFOUNDATION
-    return cv2.CAP_ANY
-
-
-def get_available_cameras(os_name):
-    cameras = []
-    if os_name == 'Windows':
-        try:
-            from pygrabber.dshow_graph import FilterGraph
-            cameras = FilterGraph().get_input_devices()
-        except ImportError:
-            cameras = ["USB Camera 0", "Webcam 1"]
-    else:
-        cameras = ["Camera 0", "Camera 1"]
-    return cameras
-
-
-class CameraManager:
-    def __init__(self):
-        self.os_name = platform.system()
-        self.api_pref = get_backend_api(self.os_name)
-        self.available_cameras = get_available_cameras(self.os_name)
-        self.active_caps = {}
-        self.latest_frames = {}
-        self.threads = {}
-        self.running = {}
-        self.locks = {}
-
-    def get_list(self):
-        return [{"id": i, "name": n, "connected": i in self.active_caps} for i, n in enumerate(self.available_cameras)]
-
-    def connect(self, cam_id):
-        if cam_id not in self.active_caps:
-            cap = cv2.VideoCapture(cam_id, self.api_pref)
-            if cap.isOpened():
-                if self.os_name == 'Linux':
-                    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'MJPG'))
-                self.active_caps[cam_id] = cap
-                self.locks[cam_id] = threading.Lock()
-                self.running[cam_id] = True
-                self.latest_frames[cam_id] = None
-                thread = threading.Thread(target=self._update_frame, args=(cam_id,), daemon=True)
-                self.threads[cam_id] = thread
-                thread.start()
-                return True
-        return False
-
-    def _update_frame(self, cam_id):
-        while self.running.get(cam_id, False):
-            cap = self.active_caps.get(cam_id)
-            if cap is None:
-                break
-            with self.locks[cam_id]:
-                ret, frame = cap.read()
-            if ret:
-                self.latest_frames[cam_id] = frame
-            else:
-                time.sleep(0.01)
-
-    def disconnect(self, cam_id):
-        if cam_id in self.active_caps:
-            self.running[cam_id] = False
-            if cam_id in self.threads:
-                self.threads[cam_id].join(timeout=1.0)
-                del self.threads[cam_id]
-
-            self.active_caps[cam_id].release()
-            del self.active_caps[cam_id]
-
-            if cam_id in self.latest_frames:
-                del self.latest_frames[cam_id]
-            return True
-        return False
-
-    def set_prop(self, cam_id, prop_name, prop_val):
-        cap = self.active_caps.get(cam_id)
-        if cap is None:
-            return False
-        try:
-            prop_id = getattr(cv2, prop_name)
-        except AttributeError:
-            print(f"Unknown OpenCV Property: {prop_name}")
-            return False
-
-        if prop_name == 'CAP_PROP_FOURCC' and isinstance(prop_val, str):
-            prop_val = cv2.VideoWriter_fourcc(*prop_val[:4])
-
-        with self.locks[cam_id]:
-            ok = cap.set(prop_id, float(prop_val))
-            actual = cap.get(prop_id)
-        print(f"set {prop_name}={prop_val} -> ok={ok}, actual={actual}")
-        return ok
-
-    def read(self, cam_id):
-        if cam_id in self.latest_frames:
-            return self.latest_frames[cam_id]
-        return None
-
-
-cam_manager = CameraManager()
-outputs = {}
-PROFILE_DIR = get_hexss_dir() / 'config' / 'camera_server' / 'profiles'
-PROFILE_DIR.mkdir(exist_ok=True, parents=True)
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-app = Flask(__name__,
-            template_folder=os.path.join(BASE_DIR, 'templates'),
-            static_folder=os.path.join(BASE_DIR, 'static'))
+
+app = Flask(
+    __name__,
+    template_folder=os.path.join(BASE_DIR, 'templates'),
+    static_folder=os.path.join(BASE_DIR, 'static'),
+)
+app.config['SEND_FILE_MAX_AGE_DEFAULT'] = 0
+register_blueprints(app)
 
 
-def get_profile_path(profile_name):
-    safe_name = "".join(c for c in (profile_name or '') if c.isalnum() or c in ('_', '-'))
-    return os.path.join(PROFILE_DIR, f"{safe_name or 'default'}.json")
+@app.after_request
+def _disable_static_cache(response):
+    if request.path.startswith('/static/'):
+        response.headers['Cache-Control'] = 'no-cache, no-store, must-revalidate'
+        response.headers['Pragma'] = 'no-cache'
+        response.headers['Expires'] = '0'
+    return response
+
+# Re-export key globals for backward compatibility with external callers/tests.
+cam_manager = runtime.cam_manager
+outputs = runtime.outputs
+PROFILE_DIR = runtime.PROFILE_DIR
 
 
 @app.route('/')
@@ -146,241 +55,33 @@ def index():
     return render_template('index.html')
 
 
-@app.route('/api/system_info', methods=['GET'])
-def system_info():
-    profiles = [f.split('.')[0] for f in os.listdir(PROFILE_DIR) if f.endswith('.json')]
-    if not profiles:
-        profiles = ['default']
+@app.route('/api/status', methods=['GET'])
+def server_status():
     return jsonify({
-        "os": cam_manager.os_name,
-        "cameras": cam_manager.get_list(),
-        "profiles": profiles
+        "success": True,
+        "status": "running",
+        "message": "Camera server is active",
     })
 
 
-@app.route('/api/connect/<int:cam_id>', methods=['POST'])
-def connect_camera(cam_id):
-    if cam_manager.connect(cam_id): return jsonify({"success": True})
-    return jsonify({"success": False})
+@app.route('/api/events', methods=['GET'])
+def sse_events():
+    """Server-Sent Events stream for camera state updates and flow execution logs."""
+    sub_queue = runtime.event_bus.subscribe()
 
-
-@app.route('/api/disconnect/<int:cam_id>', methods=['POST'])
-def disconnect_camera(cam_id):
-    if cam_manager.disconnect(cam_id): return jsonify({"success": True})
-    return jsonify({"success": False})
-
-
-@app.route('/api/profile/<profile_name>', methods=['GET'])
-def load_profile(profile_name):
-    path = get_profile_path(profile_name)
-    if os.path.exists(path):
-        with open(path, 'r', encoding='utf-8') as f:
-            return jsonify(json.load(f))
-    return jsonify({})
-
-
-@app.route('/api/profile/<profile_name>', methods=['POST'])
-def save_profile(profile_name):
-    path = get_profile_path(profile_name)
-    graph_data = request.json
-    with open(path, 'w', encoding='utf-8') as f:
-        json.dump(graph_data, f, ensure_ascii=False, indent=4)
-    return jsonify({"success": True})
-
-
-def get_execution_path(nodes, current_node_id, visited=None):
-    if visited is None:
-        visited = set()
-    path = []
-    current_node = nodes.get(current_node_id)
-    if not current_node:
-        return path
-    try:
-        node_outputs = current_node.get('outputs', {})
-        connections = []
-        if 'trigger_out' in node_outputs:
-            connections = node_outputs['trigger_out']['connections']
-        elif 'trigger' in node_outputs:
-            connections = node_outputs['trigger']['connections']
-
-        for conn in connections:
-            next_node_id = str(conn['node'])
-            if next_node_id in visited: continue
-            visited.add(next_node_id)
-            path.append(next_node_id)
-            path.extend(get_execution_path(nodes, next_node_id, visited))
-    except KeyError:
-        pass
-    return path
-
-
-@app.route('/api/execute_trigger/<profile_name>/<trigger_name>', methods=['POST', 'GET'])
-def execute_trigger(profile_name, trigger_name):
-    global outputs
-    path = get_profile_path(profile_name)
-    if not os.path.exists(path):
-        return jsonify({"success": False, "message": "ไม่พบโปรไฟล์นี้"}), 404
-
-    with open(path, 'r', encoding='utf-8') as f:
-        graph_data = json.load(f)
-
-    nodes = graph_data.get('nodes', {})
-    target_trigger_id = None
-    for n_id, node in nodes.items():
-        if node['name'] == 'Trigger' and node['data'].get('trigger_name', 'trigger1') == trigger_name:
-            target_trigger_id = n_id
-            break
-
-    if not target_trigger_id:
-        return jsonify({"success": False, "message": f"ไม่พบ Trigger: {trigger_name}"}), 404
-
-    execution_path = get_execution_path(nodes, target_trigger_id)
-    results = {}
-
-    for node_id in execution_path:
-        node = nodes[node_id]
-        node_type = node['name']
-        print(node_id, node_type)
-
-        if node_type not in ['Prop', 'Read', 'Delay']: continue
-
+    def stream():
         try:
-            if node_type == 'Delay':
-                delay_ms = float(node['data'].get('delay_ms', 100))
-                time.sleep(delay_ms / 1000.0)
-                continue
-            cam_conn = node['inputs']['cam']['connections'][0]
-            cam_node_id = str(cam_conn['node'])
-            cam_device_id = int(nodes[cam_node_id]['data'].get('cam_id', 0))
+            yield f"event: ready\ndata: {json.dumps({'cameras': runtime.cam_manager.get_list()})}\n\n"
+            while True:
+                try:
+                    msg = sub_queue.get(timeout=15.0)
+                    yield f"event: {msg['type']}\ndata: {json.dumps(msg['data'])}\n\n"
+                except queue.Empty:
+                    yield ": keepalive\n\n"
+        finally:
+            runtime.event_bus.unsubscribe(sub_queue)
 
-            if cam_device_id not in cam_manager.active_caps:
-                cam_manager.connect(cam_device_id)
-
-            if node_type == 'Prop':
-                prop_name = node['data'].get('prop_name', '')
-                prop_val = float(node['data'].get('prop_val', 0))
-                cam_manager.set_prop(cam_device_id, prop_name, prop_val)
-
-            elif node_type == 'Read':
-                output_name = node['data'].get('output_name', f'img_{node_id}')
-                frame = cam_manager.read(cam_device_id)
-                if frame is not None:
-                    outputs[output_name] = {'type': 'img', 'value': frame}
-                    _, buffer = cv2.imencode('.jpg', cv2.resize(frame, (320, 240)))
-                    img_base64 = base64.b64encode(buffer).decode('utf-8')
-                    results[output_name] = f"data:image/jpeg;base64,{img_base64}"
-        except Exception as e:
-            print(f"Error on Node {node_id}:", e)
-
-    return jsonify({"success": True, "trigger_executed": trigger_name, "images": results})
-
-
-@app.route('/api/image/<int:cam_id>', methods=['GET'])
-def get_camera_image(cam_id):
-    quality_param = request.args.get('quality', default=100, type=int)
-    quality_param = max(0, min(100, quality_param))
-    jpeg_quality = int(quality_param)
-
-    frame = cam_manager.read(cam_id)
-
-    if frame is None:
-        return jsonify({"success": False, "message": "No image found or the camera is not connected."}), 404
-
-    encode_param = [int(cv2.IMWRITE_JPEG_QUALITY), jpeg_quality]
-    success, buffer = cv2.imencode('.jpg', frame, encode_param)
-
-    if not success:
-        return jsonify({"success": False, "message": "Image encoding failed."}), 500
-
-    return Response(buffer.tobytes(), mimetype='image/jpeg')
-
-
-def generate_frames(cam_id):
-    while True:
-        frame = cam_manager.read(cam_id)
-
-        if frame is None:
-            time.sleep(0.1)
-            continue
-
-        success, buffer = cv2.imencode('.jpg', frame)
-        if not success:
-            continue
-
-        frame_bytes = buffer.tobytes()
-
-        yield (b'--frame\r\n'
-               b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
-
-        time.sleep(1.0 / 30.0)
-
-
-@app.route('/api/video/<int:cam_id>', methods=['GET'])
-def video_feed(cam_id):
-    if cam_id not in cam_manager.active_caps:
-        return jsonify({"success": False, "message": "ยังไม่ได้เชื่อมต่อกล้อง"}), 404
-
-    return Response(generate_frames(cam_id), mimetype='multipart/x-mixed-replace; boundary=frame')
-
-
-def execute_start_node(profile_name="default"):
-    path = get_profile_path(profile_name)
-    if not os.path.exists(path):
-        return
-
-    try:
-        with open(path, 'r', encoding='utf-8') as f:
-            graph_data = json.load(f)
-
-        nodes = graph_data.get('nodes', {})
-        start_node_id = None
-
-        # ค้นหาว่ามีกล่องชื่อ Start หรือไม่
-        for n_id, node in nodes.items():
-            if node['name'] == 'Start':
-                start_node_id = n_id
-                break
-
-        if not start_node_id:
-            return
-
-        print(f"[*] Found Start node in '{profile_name}' profile. Executing...")
-        execution_path = get_execution_path(nodes, start_node_id)
-
-        for node_id in execution_path:
-            node = nodes[node_id]
-            node_type = node['name']
-
-            if node_type not in ['Prop', 'Read', 'Delay']:
-                continue
-
-            if node_type == 'Delay':
-                delay_ms = float(node['data'].get('delay_ms', 100))
-                time.sleep(delay_ms / 1000.0)
-                continue
-
-            if 'cam' in node.get('inputs', {}) and node['inputs']['cam']['connections']:
-                cam_conn = node['inputs']['cam']['connections'][0]
-                cam_node_id = str(cam_conn['node'])
-                cam_device_id = int(nodes[cam_node_id]['data'].get('cam_id', 0))
-
-                if cam_device_id not in cam_manager.active_caps:
-                    print(f"[*] Auto-connecting Camera ID {cam_device_id}...")
-                    cam_manager.connect(cam_device_id)
-
-                if node_type == 'Prop':
-                    prop_name = node['data'].get('prop_name', '')
-                    prop_val = float(node['data'].get('prop_val', 0))
-                    cam_manager.set_prop(cam_device_id, prop_name, prop_val)
-                    print(f"[*] Set {prop_name} = {prop_val} for Camera {cam_device_id}")
-
-    except Exception as e:
-        print(f"[!] Error executing Start node: {e}")
-
-
-@app.route('/api/status', methods=['GET'])
-def server_status():
-    return jsonify({"success": True, "status": "running", "message": "Camera server is active"})
+    return Response(stream(), mimetype='text/event-stream', headers={'Cache-Control': 'no-cache'})
 
 
 def delayed_shutdown():
@@ -388,42 +89,52 @@ def delayed_shutdown():
     os._exit(0)
 
 
+def _is_loopback(remote_addr: Optional[str]) -> bool:
+    return remote_addr in ('127.0.0.1', '::1', '::ffff:127.0.0.1')
+
+
 @app.route('/api/shutdown', methods=['POST'])
 def shutdown_server():
+    token = request.headers.get('X-Shutdown-Token') or request.args.get('token') or ''
+    if not _is_loopback(request.remote_addr) and token != runtime.shutdown_token:
+        return error_response(
+            'FORBIDDEN',
+            'shutdown is restricted to localhost unless a valid X-Shutdown-Token is provided',
+            403,
+        )
+
     print("[*] Shutdown signal received. Releasing cameras...")
-
-    active_ids = list(cam_manager.active_caps.keys())
-    for cam_id in active_ids:
-        cam_manager.disconnect(cam_id)
-
+    for cam_id in list(runtime.cam_manager.active_caps.keys()):
+        runtime.cam_manager.disconnect(cam_id)
     threading.Thread(target=delayed_shutdown, daemon=True).start()
-
     return jsonify({"success": True, "message": "Server is shutting down..."})
 
 
-def is_server_running(port):
+def is_server_running(port: int) -> bool:
     try:
         url = f"http://127.0.0.1:{port}/api/status"
         req = urllib.request.Request(url, method='GET')
         with urllib.request.urlopen(req, timeout=1) as response:
-            if response.status == 200:
-                return True
+            return response.status == 200
     except Exception:
         return False
-    return False
 
 
-def run(host: Optional[str] = None, port: Optional[int] = None, background=False, profile_name="default"):
+def run(host: Optional[str] = None, port: Optional[int] = None, background: bool = False, profile_name: Optional[str] = None):
     c = Config(get_hexss_dir() / 'config/camera_server/cfg.py')
     c.host = c.host or '0.0.0.0'
     c.port = c.port or 2002
     host = host or c.host
     port = port or c.port
 
+    if profile_name is None:
+        profile_name = load_server_state().get('startup_profile', 'default')
+
     if is_server_running(port):
         print(f"[*] Camera Server is already running on background at http://127.0.0.1:{port}")
         print("[*] Skipped creating a new process.")
         return
+
     txt = ''
     if host != '0.0.0.0':
         txt += f'🌐 {CYAN}Camera server started at: http://{host}:{port}{END}\n'
@@ -433,18 +144,26 @@ def run(host: Optional[str] = None, port: Optional[int] = None, background=False
             txt += f'http://{_host}:{port}\n'
 
     if background:
-        script = f"from hexss import camera_server; camera_server.run(profile_name='{profile_name}', background=False, port={port})"
+        script = (
+            f"from hexss import camera_server; "
+            f"camera_server.run(host={host!r}, port={port}, background=False, profile_name={profile_name!r})"
+        )
         cmd = [sys.executable, "-c", script]
-
         if platform.system() == 'Windows':
             CREATE_NO_WINDOW = 0x08000000
             subprocess.Popen(cmd, creationflags=CREATE_NO_WINDOW, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         else:
             subprocess.Popen(cmd, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
         print(end=txt)
         return
 
     print(end=txt)
-    execute_start_node(profile_name)
+    print(f"[*] Remote shutdown token: {runtime.shutdown_token}")
+    execute_startup(
+        profile_name,
+        runtime.cam_manager,
+        runtime.outputs,
+        runtime.run_lock,
+        event_bus=runtime.event_bus,
+    )
     app.run(host=host, port=port, debug=False, use_reloader=False)

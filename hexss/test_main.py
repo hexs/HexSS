@@ -92,7 +92,7 @@ def test_windows_user_autostart_toggle_and_cli(tmp_path, monkeypatch):
     import ast
     monkeypatch.setattr(cli, "hexss_dir", tmp_path / "hexss_cfg")
     monkeypatch.setenv("APPDATA", str(tmp_path / "roaming"))
-    monkeypatch.setattr(cli.os, "name", "nt")
+    monkeypatch.setattr(hexss, "is_windows", True)
 
     fake_bin = tmp_path / "venv" / "Scripts"
     fake_bin.mkdir(parents=True)
@@ -120,6 +120,44 @@ def test_windows_user_autostart_toggle_and_cli(tmp_path, monkeypatch):
     assert cli._is_autostart_enabled("camera_server") is False
     assert not vbs.exists()
     assert not launcher.exists()
+
+
+def test_posix_autostart_rejects_zero_byte_unit_and_writes_atomically(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "hexss_dir", tmp_path / "hexss_cfg")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setattr(hexss, "is_windows", False)
+    monkeypatch.setattr(cli, "_read_crontab", lambda: "")
+
+    unit = cli._systemd_user_unit_path("camera_server")
+    launcher = cli._autostart_script_path("camera_server")
+    wants_dir = unit.parent / "default.target.wants"
+    wants_dir.mkdir(parents=True, exist_ok=True)
+    # Simulate 0-byte corrupted files after sudden Raspberry Pi power-off + wants file
+    unit.write_text("", encoding="utf-8")
+    launcher.parent.mkdir(parents=True, exist_ok=True)
+    launcher.write_text("", encoding="utf-8")
+    (wants_dir / unit.name).write_text("stale", encoding="utf-8")
+
+    monkeypatch.setattr(cli.shutil, "which", lambda name: None)
+    assert cli._is_autostart_enabled("camera_server") is False
+
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd)
+        if cmd[:3] == ["systemctl", "--user", "is-enabled"]:
+            return argparse.Namespace(returncode=0, stdout="enabled\n", stderr="")
+        return argparse.Namespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(cli.shutil, "which", lambda name: f"/usr/bin/{name}" if name in ("systemctl", "loginctl") else None)
+    monkeypatch.setattr(cli.subprocess, "run", fake_run)
+
+    assert cli._set_autostart("camera_server", True) is True
+    assert unit.stat().st_size > 0
+    assert launcher.stat().st_size > 0
+    assert not (unit.parent / f".{unit.name}.tmp").exists()
+    assert "ExecStart=" in unit.read_text(encoding="utf-8")
+    assert cli._is_autostart_enabled("camera_server") is True
 
 
 def test_file_manager_menu_alias(monkeypatch):

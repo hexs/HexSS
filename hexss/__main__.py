@@ -626,9 +626,39 @@ def _write_crontab(text):
         raise RuntimeError((proc.stderr or proc.stdout or 'crontab update failed').strip())
 
 
+def _atomic_write_text(path, text):
+    """Write text atomically and fsync file + parent directory so sudden reboot never leaves 0-byte files."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f'.{path.name}.tmp')
+    with open(tmp, 'w', encoding='utf-8') as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    if not hexss.is_windows:
+        try:
+            dir_fd = os.open(str(path.parent), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
+
+
+def _nonempty_file(path):
+    try:
+        p = Path(path)
+        if not p.exists() or os.path.realpath(p) == '/dev/null':
+            return False
+        return p.stat().st_size > 0
+    except OSError:
+        return False
+
+
 def _write_autostart_launcher(server_key):
     launcher = _autostart_script_path(server_key)
-    launcher.parent.mkdir(parents=True, exist_ok=True)
     log_path = Path(hexss_dir) / 'logs' / f'{server_key}.log'
     pkg_root = str(Path(hexss.__file__).resolve().parent.parent)
     cwd = str(Path.cwd())
@@ -657,14 +687,14 @@ def _write_autostart_launcher(server_key):
         "from hexss.__main__ import SERVERS\n"
         f"SERVERS[{server_key!r}]['start_fn'](background=False, kill=False)\n"
     )
-    launcher.write_text(code, encoding='utf-8')
+    _atomic_write_text(launcher, code)
     return launcher
 
 
 def _autostart_python_exe():
     """Prefer pythonw.exe on Windows so auto-started servers never allocate or flash a console window."""
     exe = Path(sys.executable)
-    if os.name == 'nt' and exe.name.lower() == 'python.exe':
+    if hexss.is_windows and exe.name.lower() == 'python.exe':
         pythonw = exe.with_name('pythonw.exe')
         if pythonw.exists():
             return str(pythonw)
@@ -672,17 +702,21 @@ def _autostart_python_exe():
 
 
 def _is_autostart_enabled(server_key):
-    if os.name == 'nt':
-        return _windows_startup_vbs(server_key).exists()
+    launcher = _autostart_script_path(server_key)
+    if hexss.is_windows:
+        return _nonempty_file(_windows_startup_vbs(server_key)) and _nonempty_file(launcher)
+
+    if not _nonempty_file(launcher):
+        return False
 
     unit = _systemd_user_unit_path(server_key)
-    if unit.exists():
+    if _nonempty_file(unit):
         if shutil.which('systemctl'):
             res = subprocess.run(
                 ['systemctl', '--user', 'is-enabled', unit.name],
                 capture_output=True, text=True,
             )
-            if res.returncode == 0:
+            if res.returncode == 0 and res.stdout.strip() != 'masked':
                 return True
         wants = unit.parent / 'default.target.wants' / unit.name
         if wants.exists():
@@ -696,20 +730,19 @@ def _is_autostart_enabled(server_key):
 
 def _set_autostart(server_key, enable):
     label = SERVERS[server_key]['label']
-    if os.name == 'nt':
+    if hexss.is_windows:
         vbs_path = _windows_startup_vbs(server_key)
         launcher = _autostart_script_path(server_key)
         if enable:
             try:
                 launcher = _write_autostart_launcher(server_key)
-                vbs_path.parent.mkdir(parents=True, exist_ok=True)
                 py_q = _autostart_python_exe().replace('"', '""')
                 script_q = str(launcher).replace('"', '""')
                 vbs = (
                     'Set WshShell = CreateObject("WScript.Shell")\n'
                     f'WshShell.Run """{py_q}"" ""{script_q}""", 0, False\n'
                 )
-                vbs_path.write_text(vbs, encoding='utf-8')
+                _atomic_write_text(vbs_path, vbs)
                 print(f'{GREEN}Enabled background auto start for {label}.{END}')
                 print(f'{DARKGRAY}Startup file: {vbs_path}{END}')
                 return True
@@ -735,20 +768,24 @@ def _set_autostart(server_key, enable):
         try:
             launcher = _write_autostart_launcher(server_key)
             if shutil.which('systemctl'):
-                unit.parent.mkdir(parents=True, exist_ok=True)
+                if unit.is_symlink():
+                    unit.unlink()
+                py_cmd = f'"{sys.executable}"' if ' ' in sys.executable else sys.executable
+                launcher_arg = f'"{launcher}"' if ' ' in str(launcher) else str(launcher)
                 unit_text = (
                     "[Unit]\n"
                     f"Description=HexSS {label}\n"
                     "After=network.target\n\n"
                     "[Service]\n"
                     "Type=simple\n"
-                    f'ExecStart="{sys.executable}" -u "{launcher}"\n'
+                    f"ExecStart={py_cmd} -u {launcher_arg}\n"
                     "Restart=on-failure\n"
                     "RestartSec=3\n\n"
                     "[Install]\n"
                     "WantedBy=default.target\n"
                 )
-                unit.write_text(unit_text, encoding='utf-8')
+                _atomic_write_text(unit, unit_text)
+                subprocess.run(['systemctl', '--user', 'unmask', unit.name], capture_output=True, text=True)
                 subprocess.run(['systemctl', '--user', 'daemon-reload'], capture_output=True, text=True)
                 en = subprocess.run(
                     ['systemctl', '--user', 'enable', unit.name],
@@ -756,7 +793,13 @@ def _set_autostart(server_key, enable):
                 )
                 if en.returncode == 0:
                     if shutil.which('loginctl'):
-                        subprocess.run(['loginctl', 'enable-linger', hexss.username], capture_output=True, text=True)
+                        lg = subprocess.run(
+                            ['loginctl', 'enable-linger', hexss.username],
+                            capture_output=True, text=True,
+                        )
+                        if lg.returncode != 0:
+                            print(f'{YELLOW}Note: enable-linger needs sudo if you want boot without login:{END}')
+                            print(f'  sudo loginctl enable-linger {hexss.username}')
                     print(f'{GREEN}Enabled user auto start for {label} (systemd --user).{END}')
                     print(f'{DARKGRAY}Service: {unit}{END}')
                     return True

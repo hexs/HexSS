@@ -34,12 +34,13 @@ def get_config(file_name):
     return config
 
 
-__version__ = '0.34.6'
+__version__ = '0.34.7'
 hostname = get_hostname()
 username = get_username()
 hexss_dir = get_hexss_dir()
 proxies = get_config('proxies')
 system = platform.system()  # Get the system name (e.g., 'Linux', 'Windows', 'Darwin' for macOS)
+is_windows = system == 'Windows'
 python_version = platform.python_version()
 is_64bits = sys.maxsize > 2 ** 32
 machine = platform.machine()  # Get the machine type (e.g., 'x86_64', 'AMD64', 'arm64')

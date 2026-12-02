@@ -829,3 +829,136 @@ def test_reroute_nodes_transparent_for_trigger_camera_and_images(isolated_env):
     assert "merged_rr" in body["images"]
     assert "2 imgs" in body["steps"][2]["message"]
 
+
+def test_crop_all_six_formats_clamping_and_flow(isolated_env):
+    import numpy as np
+    from hexss.camera_server.executor import compute_crop_rect
+
+    # 1000 x 800 image
+    assert compute_crop_rect("xyxy", "[100, 200, 500, 600]", 1000, 800) == (100, 200, 500, 600)
+    assert compute_crop_rect("xywh", "[500, 400, 200, 100]", 1000, 800) == (400, 350, 600, 450)
+    assert compute_crop_rect("x1y1wh", "10, 20, 300, 200", 1000, 800) == (10, 20, 310, 220)
+    assert compute_crop_rect("xyxyn", [0.1, 0.25, 0.5, 0.75], 1000, 800) == (100, 200, 500, 600)
+    # Example from user: xywhn [0.4, 0.6, 0.25, 0.25] -> cx=400, cy=480, w=250, h=200 -> (275, 380, 525, 580)
+    assert compute_crop_rect("xywhn", "[0.4,0.6,0.25,0.25]", 1000, 800) == (275, 380, 525, 580)
+    assert compute_crop_rect("x1y1whn", "[0.2, 0.5, 0.3, 0.25]", 1000, 800) == (200, 400, 500, 600)
+
+    # Clamping near boundary
+    assert compute_crop_rect("xywhn", "[0.05, 0.05, 0.2, 0.2]", 1000, 800) == (0, 0, 150, 120)
+
+    # Empty/invalid crop raises ValueError
+    with pytest.raises(ValueError):
+        compute_crop_rect("xyxy", "[500, 500, 400, 600]", 1000, 800)
+
+    _, profile_dir, mgr = isolated_env
+    mgr.os_name = "Linux"
+    runtime.outputs["src_img"] = {
+        "type": "img",
+        "value": np.zeros((800, 1000, 3), dtype=np.uint8),
+        "time": 1.0,
+        "width": 1000,
+        "height": 800,
+    }
+    prof = {
+        "version": 2,
+        "cameras": {},
+        "flow": {
+            "id": "demo@0.1.0",
+            "nodes": {
+                "1": {
+                    "id": 1,
+                    "name": "Trigger",
+                    "data": {"trigger_name": "crop_test"},
+                    "inputs": {},
+                    "outputs": {"trigger_out": {"connections": [{"node": 2, "input": "trigger_in"}]}},
+                },
+                "2": {
+                    "id": 2,
+                    "name": "Crop",
+                    "data": {
+                        "output_name": "crop1",
+                        "input_name": "src_img",
+                        "crop_format": "xywhn",
+                        "crop_box": "[0.4, 0.6, 0.25, 0.25]",
+                    },
+                    "inputs": {"trigger_in": {"connections": [{"node": 1, "output": "trigger_out"}]}, "img_in": {"connections": []}},
+                    "outputs": {"trigger_out": {"connections": []}, "img_out": {"connections": []}},
+                },
+            },
+        },
+    }
+    save_profile_file(get_profile_path("crop_prof", profile_dir), prof)
+    client = app_mod.app.test_client()
+    res = client.post("/api/execute_trigger/crop_prof/crop_test")
+    assert res.status_code == 200
+    body = res.get_json()
+    assert body["has_error"] is False
+    assert body["images_meta"]["crop1"]["width"] == 250
+    assert body["images_meta"]["crop1"]["height"] == 200
+    r_out = client.get("/api/output/crop1")
+    assert r_out.status_code == 200 and r_out.mimetype == "image/jpeg"
+
+
+def test_multi_trigger_in_and_chained_trigger(isolated_env):
+    _, profile_dir, mgr = isolated_env
+    mgr.os_name = "Linux"
+    prof = {
+        "version": 2,
+        "cameras": {},
+        "flow": {
+            "id": "demo@0.1.0",
+            "nodes": {
+                "1": {
+                    "id": 1,
+                    "name": "Trigger",
+                    "data": {"trigger_name": "trig_a", "repeat": False},
+                    "inputs": {"trigger_in": {"connections": []}},
+                    "outputs": {"trigger_out": {"connections": [{"node": 3, "input": "trigger_in"}]}},
+                },
+                "2": {
+                    "id": 2,
+                    "name": "Trigger",
+                    "data": {"trigger_name": "trig_b", "repeat": False},
+                    "inputs": {"trigger_in": {"connections": []}},
+                    "outputs": {"trigger_out": {"connections": [{"node": 3, "input": "trigger_in"}]}},
+                },
+                "3": {
+                    "id": 3,
+                    "name": "Trigger",
+                    "data": {"trigger_name": "trig_c", "repeat": False},
+                    "inputs": {
+                        "trigger_in": {
+                            "connections": [
+                                {"node": 1, "output": "trigger_out"},
+                                {"node": 2, "output": "trigger_out"},
+                            ]
+                        }
+                    },
+                    "outputs": {"trigger_out": {"connections": [{"node": 4, "input": "trigger_in"}]}},
+                },
+                "4": {
+                    "id": 4,
+                    "name": "Read",
+                    "data": {"cam_id": 0, "output_name": "shared_img", "fresh": True},
+                    "inputs": {"trigger_in": {"connections": [{"node": 3, "output": "trigger_out"}]}},
+                    "outputs": {"trigger_out": {"connections": []}},
+                },
+            },
+        },
+    }
+    migrated = migrate_profile(prof)
+    assert migrated["flow"]["nodes"]["3"]["data"]["repeat"] is False
+    assert get_execution_path(migrated["flow"]["nodes"], "1") == ["3", "4"]
+    assert get_execution_path(migrated["flow"]["nodes"], "2") == ["3", "4"]
+    assert get_execution_path(migrated["flow"]["nodes"], "3") == ["4"]
+
+    save_profile_file(get_profile_path("chain_prof", profile_dir), prof)
+    client = app_mod.app.test_client()
+    for tname in ("trig_a", "trig_b", "trig_c"):
+        res = client.post(f"/api/execute_trigger/chain_prof/{tname}")
+        assert res.status_code == 200
+        body = res.get_json()
+        assert body["has_error"] is False
+        assert "shared_img" in body["images"]
+
+

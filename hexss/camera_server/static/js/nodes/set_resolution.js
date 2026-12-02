@@ -141,9 +141,9 @@ App.nodes.SetResolutionComponent = class SetResolutionComponent extends Rete.Com
         };
 
         return node
-            .addInput(new Rete.Input('trigger_in', "Trigger In", App.triggerSocket))
+            .addInput(new Rete.Input('trigger_in', "Trigger In", App.triggerSocket, true))
             .addInput(new Rete.Input('cam', "Camera", App.cameraSocket))
-            .addOutput(new Rete.Output('trigger_out', "Trigger Out", App.triggerSocket))
+            .addOutput(new Rete.Output('trigger_out', "Trigger Out", App.triggerSocket, false))
             .addControl(new App.MyControl(this.editor, 'ctrl', ctrl));
     }
 

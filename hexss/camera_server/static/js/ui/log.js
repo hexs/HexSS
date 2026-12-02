@@ -221,6 +221,8 @@ App.log = {
             label = `⏳ Setting ${d.width || ''}×${d.height || ''}...`;
         } else if (ev.type === 'Merge Mertens') {
             label = `⏳ Merging ${d.output_name || 'HDR'}...`;
+        } else if (ev.type === 'Crop') {
+            label = `⏳ Cropping ${d.output_name || 'crop'}...`;
         }
         this.setNodeRunStatus(ev.node_id, 'active', label);
     },

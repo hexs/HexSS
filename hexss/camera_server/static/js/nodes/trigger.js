@@ -71,11 +71,6 @@ App.nodes.TriggerComponent = class TriggerComponent extends Rete.Component {
                 };
             },
             mounted() {
-                const trigIn = node.inputs.get('trigger_in');
-                if (trigIn && trigIn.connections.length > 0 && !this.repeat) {
-                    this.repeat = true;
-                    this.putData('repeat', true);
-                }
                 this.checkDuplicate();
             },
             beforeDestroy() {
@@ -132,9 +127,8 @@ App.nodes.TriggerComponent = class TriggerComponent extends Rete.Component {
                         return;
                     }
                     await App.profiles.autoSaveGraph(true);
-                    const hasLegacyLoop = (node.inputs.get('trigger_in')?.connections.length || 0) > 0;
                     this.isRunning = true;
-                    if (this.repeat || hasLegacyLoop) {
+                    if (this.repeat) {
                         await this.loopExecute();
                     } else {
                         try {
@@ -213,8 +207,8 @@ App.nodes.TriggerComponent = class TriggerComponent extends Rete.Component {
 
         return node
             .addControl(new App.MyControl(this.editor, 'ctrl', ctrl))
-            .addInput(new Rete.Input('trigger_in', "Loop In", App.triggerSocket))
-            .addOutput(new Rete.Output('trigger_out', "Trigger Out", App.triggerSocket));
+            .addInput(new Rete.Input('trigger_in', "Trigger In", App.triggerSocket, true))
+            .addOutput(new Rete.Output('trigger_out', "Trigger Out", App.triggerSocket, false));
     }
 
     worker() {}

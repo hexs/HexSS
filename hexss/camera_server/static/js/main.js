@@ -89,68 +89,380 @@ App.canvasTools = {
         const editor = App.state.editor;
         if (!editor || editor.nodes.length === 0) return;
 
-        const nodeMap = new Map(editor.nodes.map(n => [String(n.id), n]));
-        const indegree = new Map(editor.nodes.map(n => [String(n.id), 0]));
-        const children = new Map(editor.nodes.map(n => [String(n.id), []]));
+        const isFixedNode = (n) => (
+            n.name === 'Camera' ||
+            (n.name === 'Reroute' && n.data?.kind === 'camera')
+        );
+        const movableNodes = editor.nodes.filter(n => !isFixedNode(n));
+        if (movableNodes.length === 0) {
+            this.zoomToFit();
+            return;
+        }
 
-        editor.nodes.forEach(n => {
+        this.pushSnapshot();
+
+        const movableSet = new Set(movableNodes.map(n => String(n.id)));
+        const nodeMap = new Map(movableNodes.map(n => [String(n.id), n]));
+        const trigOut = new Map(movableNodes.map(n => [String(n.id), []]));
+        const trigIn = new Map(movableNodes.map(n => [String(n.id), []]));
+        const allOut = new Map(movableNodes.map(n => [String(n.id), []]));
+        const allIn = new Map(movableNodes.map(n => [String(n.id), []]));
+
+        const byPos = (a, b) => {
+            const na = nodeMap.get(a);
+            const nb = nodeMap.get(b);
+            return (na.position[1] - nb.position[1]) || (na.position[0] - nb.position[0]);
+        };
+
+        movableNodes.forEach(n => {
+            const fromId = String(n.id);
             n.outputs.forEach(out => {
+                const isTrig = out.socket?.name === 'Trigger';
                 out.connections.forEach(conn => {
-                    const targetId = String(conn.input.node.id);
-                    if (targetId !== String(n.id)) {
-                        children.get(String(n.id)).push(targetId);
-                        indegree.set(targetId, (indegree.get(targetId) || 0) + 1);
+                    const toId = String(conn.input.node.id);
+                    if (toId === fromId || !movableSet.has(toId)) return;
+                    if (!allOut.get(fromId).includes(toId)) {
+                        allOut.get(fromId).push(toId);
+                        allIn.get(toId).push(fromId);
+                    }
+                    if (isTrig && !trigOut.get(fromId).includes(toId)) {
+                        trigOut.get(fromId).push(toId);
+                        trigIn.get(toId).push(fromId);
                     }
                 });
             });
         });
 
-        const roots = editor.nodes
-            .filter(n => indegree.get(String(n.id)) === 0)
-            .map(n => String(n.id));
-        if (roots.length === 0) roots.push(String(editor.nodes[0].id));
+        trigOut.forEach(list => list.sort(byPos));
+        allOut.forEach(list => list.sort(byPos));
 
-        const level = new Map();
-        const queue = [];
-        roots.forEach(r => {
-            level.set(r, 0);
-            queue.push(r);
-        });
+        // Longest remaining Trigger path length (cycle-safe memoized DFS)
+        const trigDepthMemo = new Map();
+        const getTrigDepth = (id, visiting = new Set()) => {
+            if (trigDepthMemo.has(id)) return trigDepthMemo.get(id);
+            if (visiting.has(id)) return 0;
+            visiting.add(id);
+            let best = 0;
+            for (const nxt of trigOut.get(id) || []) {
+                best = Math.max(best, 1 + getTrigDepth(nxt, visiting));
+            }
+            visiting.delete(id);
+            trigDepthMemo.set(id, best);
+            return best;
+        };
 
-        while (queue.length > 0) {
-            const curr = queue.shift();
-            const d = level.get(curr) || 0;
-            for (const nxt of children.get(curr) || []) {
-                if (!level.has(nxt) || level.get(nxt) < d + 1) {
-                    level.set(nxt, d + 1);
-                    queue.push(nxt);
+        // Group Trigger-participating nodes into weakly connected components sorted top-to-bottom
+        const trigParticipants = movableNodes
+            .map(n => String(n.id))
+            .filter(id => {
+                const n = nodeMap.get(id);
+                return n.name === 'Trigger' || n.name === 'Start' ||
+                    trigOut.get(id).length > 0 || trigIn.get(id).length > 0;
+            });
+
+        const compVisited = new Set();
+        const trigComponents = [];
+        for (const startId of trigParticipants) {
+            if (compVisited.has(startId)) continue;
+            const comp = [];
+            const q = [startId];
+            compVisited.add(startId);
+            while (q.length > 0) {
+                const cur = q.shift();
+                comp.push(cur);
+                for (const nb of [...(trigOut.get(cur) || []), ...(trigIn.get(cur) || [])]) {
+                    if (!compVisited.has(nb)) {
+                        compVisited.add(nb);
+                        q.push(nb);
+                    }
+                }
+            }
+            let minY = Infinity, minX = Infinity;
+            comp.forEach(id => {
+                const n = nodeMap.get(id);
+                minY = Math.min(minY, n.position[1]);
+                minX = Math.min(minX, n.position[0]);
+            });
+            trigComponents.push({comp, minY, minX});
+        }
+        trigComponents.sort((a, b) => (a.minY - b.minY) || (a.minX - b.minX));
+
+        // 1) Assign horizontal rows anchored on Trigger chains (longest Spine per component gets continuous row)
+        const rowOf = new Map();
+        let nextRow = 0;
+        const placed = new Set();
+
+        for (const {comp} of trigComponents) {
+            while (true) {
+                const remaining = comp.filter(id => !placed.has(id));
+                if (remaining.length === 0) break;
+
+                const zeroIn = remaining.filter(id =>
+                    (trigIn.get(id) || []).every(p => !remaining.includes(p))
+                );
+                const pool = zeroIn.length > 0 ? zeroIn : remaining;
+                pool.sort((a, b) => {
+                    const na = nodeMap.get(a);
+                    const nb = nodeMap.get(b);
+                    const aEntry = (na.name === 'Trigger' || na.name === 'Start') ? 1 : 0;
+                    const bEntry = (nb.name === 'Trigger' || nb.name === 'Start') ? 1 : 0;
+                    if (aEntry !== bEntry) return bEntry - aEntry;
+                    const diff = getTrigDepth(b) - getTrigDepth(a);
+                    if (diff !== 0) return diff;
+                    return byPos(a, b);
+                });
+
+                let cur = pool[0];
+                const lane = [];
+                const inLane = new Set();
+                while (cur && !placed.has(cur) && !inLane.has(cur)) {
+                    lane.push(cur);
+                    inLane.add(cur);
+                    const cands = (trigOut.get(cur) || []).filter(nxt => !placed.has(nxt) && !inLane.has(nxt));
+                    if (cands.length === 0) break;
+                    cands.sort((a, b) => (getTrigDepth(b) - getTrigDepth(a)) || byPos(a, b));
+                    cur = cands[0];
+                }
+
+                const r = nextRow++;
+                lane.forEach(id => {
+                    rowOf.set(id, r);
+                    placed.add(id);
+                });
+            }
+        }
+
+        // 2) Compute acyclic topological columns prioritizing Trigger flow while keeping Image wires left-to-right
+        const dagEdges = [];
+        const dfsState = new Map(); // 0=unvisited, 1=visiting, 2=done
+        const orderedIds = [
+            ...Array.from(placed),
+            ...movableNodes.map(n => String(n.id)).filter(id => !placed.has(id)).sort(byPos)
+        ];
+        const visitCycleCheck = (u) => {
+            dfsState.set(u, 1);
+            // Visit Trigger edges first so back-edges are cut on non-trigger wires if mixed cycles exist
+            const trigSet = new Set(trigOut.get(u) || []);
+            const sortedTargets = [
+                ...(trigOut.get(u) || []),
+                ...(allOut.get(u) || []).filter(v => !trigSet.has(v))
+            ];
+            for (const v of sortedTargets) {
+                const st = dfsState.get(v) || 0;
+                if (st === 1) continue; // skip cycle back-edge
+                dagEdges.push([u, v]);
+                if (st === 0) visitCycleCheck(v);
+            }
+            dfsState.set(u, 2);
+        };
+        for (const id of orderedIds) {
+            if ((dfsState.get(id) || 0) === 0) visitCycleCheck(id);
+        }
+
+        const colOf = new Map(movableNodes.map(n => [String(n.id), 0]));
+        for (let iter = 0; iter < movableNodes.length; iter++) {
+            let changed = false;
+            for (const [u, v] of dagEdges) {
+                const nextCol = colOf.get(u) + 1;
+                if (colOf.get(v) < nextCol) {
+                    colOf.set(v, nextCol);
+                    changed = true;
+                }
+            }
+            if (!changed) break;
+        }
+
+        // Pull merging Trigger secondary lanes right so they sit close to their merge point
+        const maxColAll = Math.max(0, ...Array.from(colOf.values()));
+        for (let r = 1; r < nextRow; r++) {
+            const rowNodes = Array.from(rowOf.entries())
+                .filter(([, rv]) => rv === r)
+                .map(([id]) => id)
+                .sort((a, b) => colOf.get(b) - colOf.get(a));
+            if (rowNodes.length === 0) continue;
+            const tail = rowNodes[0];
+            const outTargets = trigOut.get(tail) || [];
+            if (outTargets.length > 0) {
+                const minTargetCol = Math.min(...outTargets.map(t => colOf.get(t) ?? maxColAll));
+                const shift = minTargetCol - 1 - colOf.get(tail);
+                if (shift > 0) {
+                    rowNodes.forEach(id => {
+                        const candidate = colOf.get(id) + shift;
+                        const maxAllowed = Math.min(
+                            ...(allOut.get(id) || []).map(v => (colOf.get(v) ?? maxColAll) - 1),
+                            candidate
+                        );
+                        colOf.set(id, Math.max(colOf.get(id), maxAllowed));
+                    });
                 }
             }
         }
-        editor.nodes.forEach(n => {
+
+        // 3) Place remaining movable non-Trigger nodes (Image consumers / standalones)
+        const remainingMovable = movableNodes
+            .map(n => String(n.id))
+            .filter(id => !placed.has(id))
+            .sort((a, b) => (colOf.get(a) - colOf.get(b)) || byPos(a, b));
+
+        const occupied = new Set();
+        rowOf.forEach((r, id) => occupied.add(`${r}:${colOf.get(id)}`));
+
+        for (const id of remainingMovable) {
+            const c = colOf.get(id);
+            const preds = allIn.get(id) || [];
+            let chosenRow = null;
+            for (const p of preds) {
+                if (rowOf.has(p)) {
+                    const candidateR = rowOf.get(p);
+                    if (!occupied.has(`${candidateR}:${c}`)) {
+                        chosenRow = candidateR;
+                        break;
+                    }
+                }
+            }
+            if (chosenRow === null) chosenRow = nextRow++;
+            while (occupied.has(`${chosenRow}:${c}`)) chosenRow++;
+            nextRow = Math.max(nextRow, chosenRow + 1);
+            rowOf.set(id, chosenRow);
+            occupied.add(`${chosenRow}:${c}`);
+            placed.add(id);
+        }
+
+        // Ensure strict uniqueness of (row, col) even on edge-case overlaps
+        const seenCells = new Set();
+        for (const n of movableNodes) {
             const id = String(n.id);
-            if (!level.has(id)) level.set(id, 0);
+            let r = rowOf.get(id) ?? 0;
+            const c = colOf.get(id) ?? 0;
+            while (seenCells.has(`${r}:${c}`)) r++;
+            seenCells.add(`${r}:${c}`);
+            rowOf.set(id, r);
+        }
+
+        // 4) Compute dynamic column X and row Y positions with generous vertical spacing for expanded nodes
+        const viewMetrics = new Map();
+        let triggerSocketOffset = null;
+        const zoom = editor.view?.area?.transform?.k || 1;
+        movableNodes.forEach(n => {
+            const id = String(n.id);
+            const view = editor.view.nodes.get(n);
+            const el = view?.el;
+            const w = el?.offsetWidth || (n.name === 'Reroute' ? 48 : 215);
+            const rawH = el?.offsetHeight || (n.name === 'Reroute' ? 26 : 210);
+            const hasPill = Boolean(el?.querySelector('.node-status-pill'));
+            const pillReserve = (n.name !== 'Reroute' && n.name !== 'Start' && !hasPill) ? 46 : 0;
+            const repeatReserve = (n.name === 'Trigger' && !n.data?.repeat) ? 24 : 0;
+            viewMetrics.set(id, {w, rawH, projectedH: rawH + pillReserve + repeatReserve});
+
+            if (triggerSocketOffset === null && n.name !== 'Reroute' && el) {
+                const sockEl = el.querySelector('.input .socket.trigger') || el.querySelector('.output .socket.trigger');
+                if (sockEl) {
+                    const nr = el.getBoundingClientRect();
+                    const sr = sockEl.getBoundingClientRect();
+                    if (nr.height > 0 && sr.height > 0) {
+                        triggerSocketOffset = (sr.top + sr.height / 2 - nr.top) / zoom;
+                    }
+                }
+            }
+        });
+        if (triggerSocketOffset === null || !Number.isFinite(triggerSocketOffset)) {
+            triggerSocketOffset = 52;
+        }
+
+        const fixedRects = editor.nodes
+            .filter(isFixedNode)
+            .map(n => {
+                const el = editor.view.nodes.get(n)?.el;
+                const w = el?.offsetWidth || (n.name === 'Reroute' ? 48 : 215);
+                const h = el?.offsetHeight || (n.name === 'Reroute' ? 26 : 225);
+                return {
+                    left: n.position[0],
+                    top: n.position[1],
+                    right: n.position[0] + w,
+                    bottom: n.position[1] + h
+                };
+            });
+
+        const maxCol = Math.max(0, ...Array.from(colOf.values()));
+        const maxRow = Math.max(0, ...Array.from(rowOf.values()));
+
+        const colWidth = [];
+        for (let c = 0; c <= maxCol; c++) {
+            let maxW = 48;
+            colOf.forEach((cv, id) => {
+                if (cv === c) maxW = Math.max(maxW, viewMetrics.get(id)?.w || 215);
+            });
+            colWidth.push(maxW);
+        }
+        const colX = [80];
+        for (let c = 0; c < maxCol; c++) {
+            const gap = colWidth[c] <= 60 ? 60 : 95;
+            colX.push(colX[c] + colWidth[c] + gap);
+        }
+
+        const ROW_GAP = 85;
+        const rowHeight = [];
+        for (let r = 0; r <= maxRow; r++) {
+            let maxH = 0;
+            rowOf.forEach((rv, id) => {
+                if (rv === r) maxH = Math.max(maxH, viewMetrics.get(id)?.projectedH || 210);
+            });
+            rowHeight.push(Math.max(120, maxH));
+        }
+
+        const rowTop = [];
+        for (let r = 0; r <= maxRow; r++) {
+            let candidateY = r === 0 ? 80 : rowTop[r - 1] + rowHeight[r - 1] + ROW_GAP;
+            const rowNodes = Array.from(rowOf.entries()).filter(([, rv]) => rv === r).map(([id]) => id);
+            // Push row down only if a node on this row would actually overlap a stationary Camera node
+            let adjusted = true;
+            while (adjusted) {
+                adjusted = false;
+                for (const id of rowNodes) {
+                    const c = colOf.get(id) ?? 0;
+                    const m = viewMetrics.get(id);
+                    const nLeft = colX[c];
+                    const nRight = nLeft + (m?.w || 215);
+                    const nBottom = candidateY + (rowHeight[r]);
+                    for (const fr of fixedRects) {
+                        const xOverlap = nLeft < fr.right + 25 && nRight > fr.left - 25;
+                        const yOverlap = candidateY < fr.bottom + 40 && nBottom > fr.top - 40;
+                        if (xOverlap && yOverlap) {
+                            candidateY = Math.round(fr.bottom + 55);
+                            adjusted = true;
+                            break;
+                        }
+                    }
+                    if (adjusted) break;
+                }
+            }
+            rowTop.push(candidateY);
+        }
+
+        movableNodes.forEach(n => {
+            const id = String(n.id);
+            const c = colOf.get(id) ?? 0;
+            const r = rowOf.get(id) ?? 0;
+            const m = viewMetrics.get(id);
+            const x = n.name === 'Reroute'
+                ? Math.round(colX[c] + Math.max(0, (colWidth[c] - (m?.w || 48)) / 2))
+                : colX[c];
+            const y = n.name === 'Reroute'
+                ? Math.round(rowTop[r] + triggerSocketOffset - (m?.rawH || 26) / 2)
+                : rowTop[r];
+            n.position = [x, y];
+            const view = editor.view.nodes.get(n);
+            if (view) view.update();
         });
 
-        const cols = new Map();
-        for (const [id, col] of level.entries()) {
-            if (!cols.has(col)) cols.set(col, []);
-            cols.get(col).push(nodeMap.get(id));
-        }
-
-        const X_GAP = 310;
-        const Y_GAP = 270;
-        for (const [col, nodes] of cols.entries()) {
-            nodes.forEach((n, rowIdx) => {
-                n.position = [80 + col * X_GAP, 80 + rowIdx * Y_GAP];
-                const view = editor.view.nodes.get(n);
-                if (view) view.update();
-            });
-        }
-        editor.view.updateConnections({node: editor.nodes[0]});
         editor.nodes.forEach(n => editor.view.updateConnections({node: n}));
+        editor.view.connections.forEach((connView, conn) => {
+            App.wires.updateConnectionView(editor, conn, true);
+        });
+        this.refreshWireHighlights();
         this.zoomToFit();
         App.profiles.autoSaveGraph();
+        this.pushSnapshot();
     },
 
     zoomToFit() {
@@ -380,6 +692,7 @@ async function initSystem() {
         "Prop": new App.nodes.PropComponent(),
         "Read": new App.nodes.ReadComponent(),
         "Delay": new App.nodes.DelayComponent(),
+        "Crop": new App.nodes.CropComponent(),
         "Merge Mertens": new App.nodes.MergeMertensComponent(),
         "Reroute": new App.nodes.RerouteComponent(),
         "Start": new App.nodes.StartComponent(),

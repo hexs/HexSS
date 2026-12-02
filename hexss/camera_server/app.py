@@ -16,6 +16,10 @@ from hexss.path import get_hexss_dir
 from hexss.pyconfig import Config
 
 hexss.check_packages('numpy', 'opencv-python', 'Flask', auto_install=True, venv_only=False)
+if hasattr(sys.stdout, 'reconfigure'):
+    sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+if hasattr(sys.stderr, 'reconfigure'):
+    sys.stderr.reconfigure(encoding='utf-8', errors='replace')
 
 from flask import Flask, Response, jsonify, render_template, request
 

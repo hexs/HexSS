@@ -127,9 +127,9 @@ App.nodes.MergeMertensComponent = class MergeMertensComponent extends Rete.Compo
         };
 
         return node
-            .addInput(new Rete.Input('trigger_in', "Trigger In", App.triggerSocket))
+            .addInput(new Rete.Input('trigger_in', "Trigger In", App.triggerSocket, true))
             .addInput(new Rete.Input('images', "Images In", App.imageSocket, true))
-            .addOutput(new Rete.Output('trigger_out', "Trigger Out", App.triggerSocket))
+            .addOutput(new Rete.Output('trigger_out', "Trigger Out", App.triggerSocket, false))
             .addOutput(new Rete.Output('img_out', "Img Out", App.imageSocket))
             .addControl(new App.MyControl(this.editor, 'ctrl', ctrl));
     }

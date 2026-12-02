@@ -336,20 +336,57 @@ body, html {
     border-radius: 10px;
     box-shadow: 0 4px 12px rgba(15, 23, 42, 0.14);
 }
+#rete .node:not(.reroute) {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    grid-auto-flow: dense;
+    align-items: center;
+    padding-bottom: 6px;
+}
+#rete .node:not(.reroute) > .title {
+    grid-column: 1 / -1;
+    order: 0;
+}
+#rete .node:not(.reroute) > .input {
+    grid-column: 1;
+    order: 1;
+    text-align: left;
+    min-width: 0;
+    padding: 2px 0;
+}
+#rete .node:not(.reroute) > .output {
+    grid-column: 2;
+    order: 2;
+    text-align: right;
+    min-width: 0;
+    padding: 2px 0;
+}
+#rete .node:not(.reroute) > .control {
+    grid-column: 1 / -1;
+    order: 3;
+    padding: 4px 2px 0 2px;
+}
+#rete .node:not(.reroute) .input-title,
+#rete .node:not(.reroute) .output-title {
+    font-size: 11px;
+    margin: 0 4px;
+    white-space: nowrap;
+}
 #rete .node.prop,
 #rete .node.read {
-    width: 220px;
-    min-width: 220px;
-    max-width: 220px;
+    width: 210px;
+    min-width: 210px;
+    max-width: 210px;
 }
 #rete .node.delay {
-    width: 165px;
-    min-width: 165px;
-    max-width: 165px;
+    width: 180px;
+    min-width: 180px;
+    max-width: 180px;
 }
 #rete .node.camera,
 #rete .node.trigger,
 #rete .node.set-resolution,
+#rete .node.crop,
 #rete .node.merge-mertens {
     width: 215px;
     min-width: 205px;
@@ -363,7 +400,8 @@ body, html {
 #rete .node.prop,
 #rete .node.set-resolution          { background: #0ea5e9; border-color: #0284c7; }
 #rete .node.read,
-#rete .node.delay                   { background: #64748b; border-color: #475569; }
+#rete .node.delay,
+#rete .node.crop                    { background: #64748b; border-color: #475569; }
 #rete .node.merge-mertens           { background: #0f766e; border-color: #115e59; }
 #rete .node.start,
 #rete .node.trigger                 { background: #8b5cf6; border-color: #7c3aed; }

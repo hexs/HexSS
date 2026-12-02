@@ -8,7 +8,7 @@ App.nodes.StartComponent = class StartComponent extends Rete.Component {
     }
 
     builder(node) {
-        return node.addOutput(new Rete.Output('trigger_out', "Trigger Out", App.triggerSocket));
+        return node.addOutput(new Rete.Output('trigger_out', "Trigger Out", App.triggerSocket, false));
     }
 
     worker() {}

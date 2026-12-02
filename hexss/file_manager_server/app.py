@@ -1101,10 +1101,19 @@ def run(
         log_dir.mkdir(parents=True, exist_ok=True)
         log_path = log_dir / 'file_manager_server.log'
 
-        cmd = [sys.executable, '-u', str(Path(__file__).resolve()), '--host', host, '--port', str(port)]
-        if kill_port_process:
-            cmd.append('--kill-port-process')
-        kwargs = {}
+        script = (
+            f"from hexss.file_manager_server.app import run; "
+            f"run(host={host!r}, port={port}, background=False, kill_port_process={bool(kill_port_process)!r})"
+        )
+        cmd = [sys.executable, '-u', '-c', script]
+        env = os.environ.copy()
+        env['PYTHONIOENCODING'] = 'utf-8'
+        env['PYTHONUTF8'] = '1'
+        pkg_parent = str(Path(hexss.__file__).resolve().parent.parent)
+        existing_pp = env.get('PYTHONPATH', '')
+        if pkg_parent not in existing_pp.split(os.pathsep):
+            env['PYTHONPATH'] = f"{pkg_parent}{os.pathsep}{existing_pp}" if existing_pp else pkg_parent
+        kwargs = {'env': env}
         if platform.system() == 'Windows':
             # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
             kwargs['creationflags'] = 0x08000000 | 0x00000200

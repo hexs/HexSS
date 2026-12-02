@@ -16,8 +16,8 @@ App.nodes.RerouteComponent = class RerouteComponent extends Rete.Component {
                 : App.triggerSocket;
 
         return node
-            .addInput(new Rete.Input('in', "", socket, kind === 'image'))
-            .addOutput(new Rete.Output('out', "", socket));
+            .addInput(new Rete.Input('in', "", socket, kind === 'image' || kind === 'trigger'))
+            .addOutput(new Rete.Output('out', "", socket, kind !== 'trigger'));
     }
 
     worker() {}

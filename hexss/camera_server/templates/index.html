@@ -9,7 +9,7 @@
     <script src="https://cdn.jsdelivr.net/npm/rete@1.4.5/build/rete.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/rete-vue-render-plugin@0.2.1/build/vue-render-plugin.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/rete-connection-plugin@0.9.0/build/connection-plugin.min.js"></script>
-    <link rel="stylesheet" href="/static/css/style.css?v=5">
+    <link rel="stylesheet" href="/static/css/style.css?v=6">
 </head>
 <body>
 
@@ -59,6 +59,7 @@
             <div class="drag-item prop" draggable="true" data-type="Set Resolution">Set Resolution</div>
             <div class="drag-item func" draggable="true" data-type="Read">Read Frame</div>
             <div class="drag-item func" draggable="true" data-type="Delay">Delay (ms)</div>
+            <div class="drag-item func" draggable="true" data-type="Crop">Crop</div>
             <div class="drag-item func merge" draggable="true" data-type="Merge Mertens">Merge Mertens</div>
         </div>
 
@@ -286,20 +287,21 @@
 
 <script src="/static/js/state.js"></script>
 <script src="/static/js/api.js"></script>
-<script src="/static/js/nodes/trigger.js"></script>
-<script src="/static/js/nodes/set_property.js"></script>
-<script src="/static/js/nodes/set_resolution.js"></script>
-<script src="/static/js/nodes/delay.js"></script>
-<script src="/static/js/nodes/read.js"></script>
-<script src="/static/js/nodes/merge_mertens.js"></script>
-<script src="/static/js/nodes/reroute.js"></script>
-<script src="/static/js/nodes/legacy.js"></script>
+<script src="/static/js/nodes/trigger.js?v=6"></script>
+<script src="/static/js/nodes/set_property.js?v=6"></script>
+<script src="/static/js/nodes/set_resolution.js?v=6"></script>
+<script src="/static/js/nodes/delay.js?v=6"></script>
+<script src="/static/js/nodes/read.js?v=6"></script>
+<script src="/static/js/nodes/crop.js?v=6"></script>
+<script src="/static/js/nodes/merge_mertens.js?v=6"></script>
+<script src="/static/js/nodes/reroute.js?v=6"></script>
+<script src="/static/js/nodes/legacy.js?v=6"></script>
 <script src="/static/js/ui/log.js?v=3"></script>
 <script src="/static/js/ui/preview.js?v=3"></script>
 <script src="/static/js/ui/cameras_panel.js?v=3"></script>
 <script src="/static/js/ui/profiles.js?v=3"></script>
 <script src="/static/js/ui/api_panel.js?v=3"></script>
 <script src="/static/js/ui/wires.js?v=5"></script>
-<script src="/static/js/main.js?v=5"></script>
+<script src="/static/js/main.js?v=8"></script>
 </body>
 </html>

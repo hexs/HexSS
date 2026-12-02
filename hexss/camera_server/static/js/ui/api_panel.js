@@ -12,7 +12,7 @@ App.apiPanel = {
 
         const triggers = st.editor ? st.editor.nodes.filter(n => n.name === 'Trigger') : [];
         const reads = st.editor
-            ? st.editor.nodes.filter(n => n.name === 'Read' || n.name === 'Merge Mertens')
+            ? st.editor.nodes.filter(n => n.name === 'Read' || n.name === 'Merge Mertens' || n.name === 'Crop')
             : [];
 
         const makeCard = (title, rows) => {

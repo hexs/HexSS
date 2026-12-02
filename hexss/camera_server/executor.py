@@ -1,5 +1,7 @@
 import base64
+import json
 import math
+import re
 import time
 
 import cv2
@@ -7,6 +9,72 @@ import numpy as np
 
 from . import runtime
 from .profiles import load_profile_data
+
+CROP_FORMATS = ('xyxy', 'xywh', 'x1y1wh', 'xyxyn', 'xywhn', 'x1y1whn')
+
+
+def parse_crop_box(raw_box) -> tuple[float, float, float, float]:
+    """Parse 4 crop values from a list/tuple or string like '[0.4, 0.6, 0.25, 0.25]'."""
+    vals = None
+    if isinstance(raw_box, (list, tuple)):
+        vals = list(raw_box)
+    elif isinstance(raw_box, str):
+        text = raw_box.strip()
+        if text.startswith('[') and text.endswith(']'):
+            try:
+                parsed = json.loads(text)
+                if isinstance(parsed, list):
+                    vals = parsed
+            except Exception:
+                pass
+        if vals is None:
+            cleaned = text.strip('[]() ')
+            parts = [p for p in re.split(r'[\s,;]+', cleaned) if p]
+            vals = parts
+    else:
+        raise ValueError(f'invalid crop box: {raw_box!r}')
+
+    if len(vals) != 4:
+        raise ValueError(f'crop box must have 4 numbers, got {len(vals)}')
+    nums = []
+    for v in vals:
+        f = float(v)
+        if math.isnan(f) or math.isinf(f):
+            raise ValueError(f'invalid crop number: {v!r}')
+        nums.append(f)
+    return nums[0], nums[1], nums[2], nums[3]
+
+
+def compute_crop_rect(fmt: str, raw_box, img_w: int, img_h: int) -> tuple[int, int, int, int]:
+    """Convert xyxy/xywh/x1y1wh (pixel or normalized) into clamped integer (x1, y1, x2, y2)."""
+    fmt = (fmt or 'xywhn').strip().lower()
+    if fmt not in CROP_FORMATS:
+        raise ValueError(f'unsupported crop format {fmt!r}; expected one of {CROP_FORMATS}')
+    a, b, c, d = parse_crop_box(raw_box)
+
+    if fmt == 'xyxy':
+        x1, y1, x2, y2 = a, b, c, d
+    elif fmt == 'xywh':
+        x1, y1, x2, y2 = a - c / 2.0, b - d / 2.0, a + c / 2.0, b + d / 2.0
+    elif fmt == 'x1y1wh':
+        x1, y1, x2, y2 = a, b, a + c, b + d
+    elif fmt == 'xyxyn':
+        x1, y1, x2, y2 = a * img_w, b * img_h, c * img_w, d * img_h
+    elif fmt == 'xywhn':
+        x1 = (a - c / 2.0) * img_w
+        y1 = (b - d / 2.0) * img_h
+        x2 = (a + c / 2.0) * img_w
+        y2 = (b + d / 2.0) * img_h
+    else:  # x1y1whn
+        x1, y1, x2, y2 = a * img_w, b * img_h, (a + c) * img_w, (b + d) * img_h
+
+    ix1 = max(0, min(img_w, int(round(x1))))
+    iy1 = max(0, min(img_h, int(round(y1))))
+    ix2 = max(0, min(img_w, int(round(x2))))
+    iy2 = max(0, min(img_h, int(round(y2))))
+    if ix2 <= ix1 or iy2 <= iy1:
+        raise ValueError(f'empty crop region ({ix1}, {iy1}, {ix2}, {iy2}) for {img_w}x{img_h}')
+    return ix1, iy1, ix2, iy2
 
 
 def encode_thumbnail(frame, max_width: int = 480, quality: int = 80) -> str | None:
@@ -150,6 +218,21 @@ def _resolve_merge_image_names(nodes: dict, node: dict) -> list[str]:
     return names
 
 
+def _resolve_single_image_name(nodes: dict, node: dict) -> str:
+    """Resolve input image name from wired 'img_in' (tracing Reroutes) first, else node's input_name."""
+    conns = node.get('inputs', {}).get('img_in', {}).get('connections', [])
+    if conns:
+        src = _trace_camera_node(nodes, str(conns[0].get('node')))
+        if src:
+            src_data = src.get('data', {})
+            prefix = 'merged' if src.get('name') == 'Merge Mertens' else ('crop' if src.get('name') == 'Crop' else 'img')
+            return (src_data.get('output_name') or f"{prefix}_{src.get('id', conns[0].get('node'))}").strip()
+    name = (node.get('data', {}).get('input_name') or '').strip()
+    if not name:
+        raise RuntimeError('Crop node has no input image')
+    return name
+
+
 def iter_flow(
     nodes: dict,
     entry_id: str,
@@ -172,7 +255,7 @@ def iter_flow(
 
         node = nodes[node_id]
         ntype = node.get('name')
-        if ntype not in ('Prop', 'Set Resolution', 'Read', 'Delay', 'Merge Mertens'):
+        if ntype not in ('Prop', 'Set Resolution', 'Read', 'Delay', 'Merge Mertens', 'Crop'):
             continue
 
         yield 'step_start', {
@@ -251,6 +334,40 @@ def iter_flow(
                 step_image_meta = meta
                 align_txt = ' + align' if align_images else ''
                 step['message'] = f"{out_name}: {w}x{h} ({len(src_frames)} imgs{align_txt})"
+
+            elif ntype == 'Crop':
+                d = node.get('data', {})
+                in_name = _resolve_single_image_name(nodes, node)
+                item = outputs.get(in_name)
+                if not item or item.get('type') != 'img' or item.get('value') is None:
+                    raise RuntimeError(f'missing input image: {in_name}')
+
+                src_frame = item['value']
+                src_h, src_w = src_frame.shape[:2]
+                fmt = d.get('crop_format', 'xywhn')
+                raw_box = d.get('crop_box', '[0.5, 0.5, 0.5, 0.5]')
+                x1, y1, x2, y2 = compute_crop_rect(fmt, raw_box, src_w, src_h)
+                cropped = src_frame[y1:y2, x1:x2].copy()
+
+                out_name = (d.get('output_name') or f'crop_{node_id}').strip()
+                h, w = cropped.shape[:2]
+                ts = time.time()
+                outputs[out_name] = {
+                    'type': 'img',
+                    'value': cropped,
+                    'time': ts,
+                    'width': w,
+                    'height': h,
+                }
+                thumb = encode_thumbnail(cropped, max_width=thumb_width)
+                if thumb:
+                    images[out_name] = thumb
+                    step_image = thumb
+                meta = {'width': w, 'height': h, 'time': ts}
+                images_meta[out_name] = meta
+                step_image_name = out_name
+                step_image_meta = meta
+                step['message'] = f"{out_name}: {w}x{h} ({fmt} [{x1},{y1},{x2},{y2}])"
 
             else:
                 cam_id, cam_cfg = resolve_camera(nodes, node, cam_manager=cam_manager, cameras_cfg=cameras_cfg)

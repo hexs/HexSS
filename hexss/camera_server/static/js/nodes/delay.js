@@ -40,8 +40,8 @@ App.nodes.DelayComponent = class DelayComponent extends Rete.Component {
         };
 
         return node
-            .addInput(new Rete.Input('trigger_in', "Trigger In", App.triggerSocket))
-            .addOutput(new Rete.Output('trigger_out', "Trigger Out", App.triggerSocket))
+            .addInput(new Rete.Input('trigger_in', "Trigger In", App.triggerSocket, true))
+            .addOutput(new Rete.Output('trigger_out', "Trigger Out", App.triggerSocket, false))
             .addControl(new App.MyControl(this.editor, 'ctrl', ctrl));
     }
 

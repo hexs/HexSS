@@ -1,6 +1,6 @@
 import threading
 from typing import Callable, Tuple, List, Optional
-
+import warnings
 
 class Multithread:
     """
@@ -8,6 +8,12 @@ class Multithread:
     """
 
     def __init__(self):
+        warnings.warn(
+            "hexss.threading is deprecated. Use hexss.thread_manager instead.",
+            category=DeprecationWarning,
+            stacklevel=2
+        )
+
         """
         Initialize the Multithread manager with an empty list of threads
         and a lock for thread-safe operations.

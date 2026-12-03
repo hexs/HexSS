@@ -1,5 +1,4 @@
 from hexss.download import download
-from hexss.env import set_proxy; set_proxy()  # if use hexss proxy
 
 download(
     'https://downloads.raspberrypi.com/raspios_full_arm64/images/raspios_full_arm64-2025-10-02/2025-10-01-raspios-trixie-arm64-full.img.xz'

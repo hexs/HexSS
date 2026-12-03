@@ -1,18 +1,17 @@
 import time
 
-from hexss import close_port
 from hexss.config import load_config
 from hexss.constants.terminal_color import *
+from hexss.control_robot import app
 from hexss.control_robot.robot import Robot
+from hexss.network import kill_process_on_port
 from hexss.serial import get_comport
 from hexss.threading import Multithread
-from hexss.control_robot import app
 
 
 def read_mem(robot):
     ...
     while True:
-
         # print(robot.read_bit(1, robot.DSS1, robot.SV))
 
         robot.read_register(1)
@@ -32,7 +31,7 @@ def main():
         "ipv4": '0.0.0.0',
         "port": 2005,
     })
-    close_port(config['ipv4'], config['port'])
+    kill_process_on_port(config['port'], config['ipv4'])
 
     data = {
         'config': config,

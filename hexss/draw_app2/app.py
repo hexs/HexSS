@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import threading
 from pprint import pprint
+from typing import Optional
 import hexss
 
 hexss.check_packages('opencv-python', 'Flask', auto_install=True)
@@ -19,9 +20,6 @@ import hexss.path
 from hexss.json import json_load, json_update
 from hexss.draw_app2.media_dataset import MediaDataset
 
-from hexss.env import set_proxy
-
-set_proxy()
 
 app = Flask(__name__)
 
@@ -678,7 +676,7 @@ def api_detect_config():
     return jsonify({'status': 'success', 'config': config})
 
 
-def run():
+def run(host: Optional[str] = None, port: Optional[int] = None):
     from hexss.pyconfig import Config
     cfg = Config('config.py', '''
 from pathlib import Path
@@ -732,16 +730,19 @@ data_store = {
 }
 ''')
 
+    host = host or cfg.ipv4
+    port = int(port or cfg.port)
+
     if cfg.open_browser is True:
         from hexss.network import open_url
-        url = '127.0.0.1' if cfg.ipv4 == '0.0.0.0' else cfg.ipv4
-        open_url(f'http://{url}:{cfg.port}')
+        url = '127.0.0.1' if host == '0.0.0.0' else host
+        open_url(f'http://{url}:{port}')
 
     cfg.data_store['media_dir'].mkdir(parents=True, exist_ok=True)
     app.config['data'] = cfg.data_store
 
     pprint(cfg.data_store)
-    app.run(host=cfg.ipv4, port=cfg.port, debug=True, use_reloader=False, threaded=True)
+    app.run(host=host, port=port, debug=True, use_reloader=False, threaded=True)
 
 
 if __name__ == '__main__':

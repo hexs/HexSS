@@ -1,7 +1,5 @@
 import argparse
 import sys
-from unittest.mock import MagicMock
-
 import pytest
 
 import hexss
@@ -194,9 +192,15 @@ def test_main_cli_server_flags(monkeypatch):
     cli.main()
     monkeypatch.setattr(sys, "argv", ["hexss", "camera_server", "--stop", "--port", "2500"])
     cli.main()
+    monkeypatch.setattr(sys, "argv", ["hexss", "file_manager_server"])
+    cli.main()
+    monkeypatch.setattr(sys, "argv", ["hexss", "file_manager_server", "-b", "--host", "127.0.0.1", "--port", "2501"])
+    cli.main()
     monkeypatch.setattr(sys, "argv", ["hexss", "file_manager_server", "-f"])
     cli.main()
-    monkeypatch.setattr(sys, "argv", ["hexss", "labeler_server", "-b"])
+    monkeypatch.setattr(sys, "argv", ["hexss", "labeler_server", "-b", "--host", "127.0.0.1", "--port", "2503"])
+    cli.main()
+    monkeypatch.setattr(sys, "argv", ["hexss", "frame_publisher_server", "--host", "127.0.0.1", "--port", "2504"])
     cli.main()
     monkeypatch.setattr(sys, "argv", ["hexss", "frame_publisher_server", "--stop"])
     cli.main()
@@ -205,8 +209,52 @@ def test_main_cli_server_flags(monkeypatch):
         ("start", "camera_server", True, True, {"host": None, "port": 2500, "profile": "p1"}),
         ("stop", "camera_server", 2500),
         ("start", "file_manager_server", False, False, {"host": None, "port": 2123}),
-        ("start", "labeler_server", True, False, {"host": None, "port": 2123}),
+        ("start", "file_manager_server", True, False, {"host": "127.0.0.1", "port": 2501}),
+        ("start", "file_manager_server", False, False, {"host": None, "port": 2123}),
+        ("start", "labeler_server", True, False, {"host": "127.0.0.1", "port": 2503}),
+        ("start", "frame_publisher_server", False, False, {"host": "127.0.0.1", "port": 2504}),
         ("stop", "frame_publisher_server", 2123),
+    ]
+
+    # -b and -f are mutually exclusive across all servers
+    for key in ("camera_server", "file_manager_server", "labeler_server", "frame_publisher_server"):
+        monkeypatch.setattr(sys, "argv", ["hexss", key, "-b", "-f"])
+        with pytest.raises(SystemExit):
+            cli.main()
+
+
+def test_start_labeler_and_frame_publisher_forward_host_port(monkeypatch):
+    fg_calls = []
+    bg_calls = []
+
+    class FakeModule:
+        def __init__(self, name):
+            self.name = name
+
+        def run(self, host=None, port=None):
+            fg_calls.append((self.name, host, port))
+
+    monkeypatch.setattr(cli.importlib, "import_module", lambda name: FakeModule(name))
+    monkeypatch.setattr(cli, "is_port_listening", lambda *a, **kw: False)
+    monkeypatch.setattr(cli, "_http_status_ok", lambda *a, **kw: False)
+    monkeypatch.setattr(
+        cli,
+        "_spawn_background_server",
+        lambda label, code, log_name, host, port, status_path: bg_calls.append((label, code, host, port)) or True,
+    )
+
+    cli._start_labeler_server(background=False, host="127.0.0.1", port=2603)
+    cli._start_labeler_server(background=True, host="127.0.0.1", port=2603)
+    cli._start_frame_publisher_server(background=False, host="127.0.0.1", port=2604)
+    cli._start_frame_publisher_server(background=True, host="127.0.0.1", port=2604)
+
+    assert fg_calls == [
+        ("hexss.draw_app2.app", "127.0.0.1", 2603),
+        ("hexss.frame_publisher.server", "127.0.0.1", 2604),
+    ]
+    assert bg_calls == [
+        ("Labeler server", "from hexss.draw_app2.app import run; run(host='127.0.0.1', port=2603)", "127.0.0.1", 2603),
+        ("Frame publisher server", "from hexss.frame_publisher.server import run; run(host='127.0.0.1', port=2604)", "127.0.0.1", 2604),
     ]
 
 

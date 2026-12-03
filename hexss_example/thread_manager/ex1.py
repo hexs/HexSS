@@ -1,12 +1,22 @@
 import cv2
 import time
-
+import hexss
 from hexss.thread_manager import ThreadManager
-import hexss.server.file_manager_server
+import hexss.file_manager_server
+
+
+def get_backend_api():
+    if hexss.system == 'Windows':
+        return cv2.CAP_DSHOW
+    if hexss.system == 'Linux':
+        return cv2.CAP_V4L2
+    if hexss.system == 'Darwin':
+        return cv2.CAP_AVFOUNDATION
+    return cv2.CAP_ANY
 
 
 def capture(data, stop_event):
-    cap = cv2.VideoCapture(0)
+    cap = cv2.VideoCapture(0, get_backend_api())
     while not stop_event.is_set():
         ret, frame = cap.read()
         if ret: data['img'] = frame
@@ -26,7 +36,7 @@ def show(data, stop_event):
 
 
 def file_manager_server():
-    hexss.server.file_manager_server.run()
+    hexss.file_manager_server.run()
 
 
 def count():

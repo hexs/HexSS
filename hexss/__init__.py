@@ -2,13 +2,11 @@ import os
 import platform
 import sys
 from .json import json_load, json_dump, json_update
-from .network import open_url, get_ipv4, is_port_available, close_port
 from .kill import kill
 from .string import secure_filename, random_str
 from .python import check_packages, install, upgrade
 from .path import get_hexss_dir
 from . import env
-from .pyconfig import Config
 
 
 def get_hostname() -> str:
@@ -34,7 +32,7 @@ def get_config(file_name):
     return config
 
 
-__version__ = '0.34.7'
+__version__ = '1.0.0'
 hostname = get_hostname()
 username = get_username()
 hexss_dir = get_hexss_dir()

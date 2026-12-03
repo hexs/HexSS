@@ -1,4 +1,4 @@
-from hexss import close_port
+from hexss.network import kill_process_on_port
 from hexss.config import load_config
 from hexss.constants.terminal_color import *
 from hexss.serial import get_comport
@@ -29,7 +29,7 @@ def main():
         }
     })
     robot = Robot(comport=comport, baudrate=38400, slaves=config['slaves'])
-    close_port(config['ipv4'], config['port'])
+    kill_process_on_port(config['port'], config['ipv4'])
 
     data = {
         'config': config,

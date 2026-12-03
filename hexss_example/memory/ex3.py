@@ -1,8 +1,10 @@
 import time
+from pprint import pprint
+
 from hexss import keyboard
 
 from hexss.memory import Memory
-from hexss.threading import Multithread
+from hexss.thread_manager import ThreadManager
 from hexss.constants import *
 
 '''
@@ -128,16 +130,20 @@ if __name__ == '__main__':
 
     }
 
-    m = Multithread()
+    m = ThreadManager()
 
-    m.add_func(enable, args=(data,))
-    m.add_func(main, args=(data,))
+    m.add_task(enable, args=(data,))
+    m.add_task(main, args=(data,))
 
-    m.start()
+    m.start_all()
     while data.get("running"):
+        print()
         print(data['started'])
-        print(m.get_status())
-        if len(data['started']) == 2:
-            break
+        pprint(m.get_status())
         time.sleep(1)
-    m.join()
+        for status in m.get_status():
+            if status['error']:
+                print(status['task_id'])
+                print(status['error'])
+                data["running"] = False
+    m.join_all()

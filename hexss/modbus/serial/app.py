@@ -10,7 +10,7 @@ hexss.check_packages('pandas', 'Flask', auto_install=True)
 from flask import Flask, render_template, request, jsonify, abort, Response
 from werkzeug.exceptions import HTTPException
 from hexss import get_hostname
-from hexss.network import get_all_ipv4
+from hexss.network import get_local_ipv4_hosts
 from .robot import Robot
 
 app = Flask(__name__, static_folder='static', template_folder='templates')
@@ -208,7 +208,7 @@ def run(data, robot):
     ipv4 = data['config']['ipv4']
     port = data['config']['port']
     if ipv4 == '0.0.0.0':
-        for host in {'127.0.0.1', *get_all_ipv4(), get_hostname()}:
+        for host in {'127.0.0.1', *get_local_ipv4_hosts(), get_hostname()}:
             print(f"Running on http://{host}:{port}")
     else:
         print(f"Running on http://{ipv4}:{port}")

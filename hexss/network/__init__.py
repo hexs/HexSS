@@ -2,54 +2,8 @@ import os
 from typing import List, Tuple
 
 import hexss
-import warnings
 from .utils import get_ip_addresses, get_primary_ipv4, is_port_listening, get_local_ipv4_hosts, open_url, \
     kill_process_on_port
-
-
-def get_ipv4() -> str:
-    warnings.warn(
-        "get_ipv4() is deprecated. Use get_primary_ipv4() instead.",
-        category=DeprecationWarning,
-        stacklevel=2
-    )
-    return get_primary_ipv4()
-
-
-def get_ips() -> Tuple[List[str], List[str]]:
-    warnings.warn(
-        "get_ips() is deprecated. Use get_ip_addresses() instead.",
-        category=DeprecationWarning,
-        stacklevel=2
-    )
-    return get_ip_addresses(True)
-
-
-def get_all_ipv4() -> List[str]:
-    warnings.warn(
-        "get_all_ipv4() is deprecated. Use get_local_ipv4_hosts() instead.",
-        category=DeprecationWarning,
-        stacklevel=2
-    )
-    return get_local_ipv4_hosts()
-
-
-def is_port_available(ip: str, port: int) -> bool:
-    warnings.warn(
-        "is_port_available() is deprecated. Use is_port_listening() instead.",
-        category=DeprecationWarning,
-        stacklevel=2
-    )
-    return is_port_listening(ip, port)
-
-
-def close_port(ip: str, port: int, verbose: bool = True) -> None:
-    warnings.warn(
-        "close_port() is deprecated. Use kill_process_on_port() instead.",
-        category=DeprecationWarning,
-        stacklevel=2
-    )
-    kill_process_on_port(port, ip)
 
 
 def scan_wifi():

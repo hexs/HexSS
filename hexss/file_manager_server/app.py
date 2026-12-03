@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Optional
 
 import hexss
-from hexss import Config
+from hexss.pyconfig import Config
 from hexss.constants import *
 from hexss.network import get_local_ipv4_hosts, kill_process_on_port
 from hexss.path import iterdir, list_drives, last_component, get_hexss_dir

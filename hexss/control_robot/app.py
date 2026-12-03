@@ -11,7 +11,7 @@ check_packages('pandas', 'Flask', auto_install=True)
 import pandas as pd
 from flask import Flask, render_template, request, jsonify, abort, Response
 from hexss import get_hostname
-from hexss.network import get_all_ipv4
+from hexss.network import get_local_ipv4_hosts
 from hexss.control_robot.pretty_dataframe import column_mapping, read_p_df, write_p_df
 
 # Configure logging
@@ -209,7 +209,7 @@ def run(data, robot):
     ipv4 = data['config']['ipv4']
     port = data['config']['port']
     if ipv4 == '0.0.0.0':
-        for ipv4_ in {'127.0.0.1', *get_all_ipv4(), get_hostname()}:
+        for ipv4_ in {'127.0.0.1', *get_local_ipv4_hosts(), get_hostname()}:
             logging.info(f"Running on http://{ipv4_}:{port}")
     else:
         logging.info(f"Running on http://{ipv4}:{port}")

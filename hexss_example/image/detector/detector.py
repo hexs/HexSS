@@ -1,4 +1,3 @@
-from hexss.env import set_proxy; set_proxy()
 from hexss.image import Image
 from hexss.image.detector import Detector
 

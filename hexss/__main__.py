@@ -526,12 +526,12 @@ def _start_labeler_server(background=False, kill=False, host=None, port=None):
         if is_port_listening('127.0.0.1', port, timeout=0.2):
             print(f"[*] Labeler Server is already listening on port {port}")
             return
-        code = "from hexss.draw_app2.app import run; run()"
+        code = f"from hexss.draw_app2.app import run; run(host={host!r}, port={port})"
         _spawn_background_server('Labeler server', code, 'labeler_server.log', host, port, '/')
         return
 
     mod = importlib.import_module('hexss.draw_app2.app')
-    mod.run()
+    mod.run(host=host, port=port)
 
 
 def _start_frame_publisher_server(background=False, kill=False, host=None, port=None):
@@ -546,13 +546,13 @@ def _start_frame_publisher_server(background=False, kill=False, host=None, port=
         if _http_status_ok(port, '/api/health'):
             print(f"[*] Frame Publisher Server is already running at http://127.0.0.1:{port}")
             return
-        code = "from hexss.frame_publisher.server import run; run()"
+        code = f"from hexss.frame_publisher.server import run; run(host={host!r}, port={port})"
         _spawn_background_server('Frame publisher server', code, 'frame_publisher_server.log', host, port,
                                  '/api/health')
         return
 
     mod = importlib.import_module('hexss.frame_publisher.server')
-    mod.run()
+    mod.run(host=host, port=port)
 
 
 SERVERS = {
@@ -570,7 +570,7 @@ SERVERS = {
         'status_path': '/api/status',
         'start_fn': _start_file_manager_server,
         'stop_fn': _stop_file_manager_server,
-        'default_bg': True,
+        'default_bg': False,
     },
     'labeler_server': {
         'label': 'Labeler server',
@@ -936,10 +936,12 @@ def _handle_server_cli(server_key, args):
         print('Stopped.' if ok else f'Could not stop the server on port {port}.')
         return
 
-    if spec['default_bg']:
-        bg = not getattr(args, 'foreground', False)
+    if getattr(args, 'foreground', False):
+        bg = False
+    elif getattr(args, 'background', False):
+        bg = True
     else:
-        bg = bool(getattr(args, 'background', False))
+        bg = bool(spec.get('default_bg', False))
 
     kill = bool(getattr(args, 'kill_port_process', False))
     extra = {}
@@ -1037,6 +1039,23 @@ def show_menu():
         _pause_for_menu()
 
 
+def _add_server_subparser(subparsers, name, *, aliases, help_text, server_key, with_profile=False):
+    """Register a server subcommand with unified host/port/mode/control flags."""
+    sp = subparsers.add_parser(name, aliases=aliases, help=help_text)
+    sp.add_argument('--host', help='host address to bind')
+    sp.add_argument('--port', type=int, help='port number')
+    if with_profile:
+        sp.add_argument('--profile', help='startup profile name')
+    mode = sp.add_mutually_exclusive_group()
+    mode.add_argument('-b', '--background', action='store_true', help='run in the background')
+    mode.add_argument('-f', '--foreground', action='store_true', help='run in the foreground (default)')
+    sp.add_argument('-k', '--kill-port-process', action='store_true', help='kill the process using the port first')
+    sp.add_argument('--stop', action='store_true', help='stop the running server')
+    sp.add_argument('--autostart', choices=['on', 'off'], help='enable or disable user auto start on boot')
+    sp.set_defaults(func=lambda a, k=server_key: _handle_server_cli(k, a))
+    return sp
+
+
 def main():
     parser = argparse.ArgumentParser(
         prog='hexss',
@@ -1067,58 +1086,35 @@ def main():
     cfg.add_argument('-T', '--text', action='store_true', help='Interpret value as text')
     cfg.set_defaults(func=run_config)
 
-    # camera_server
-    cs = subparsers.add_parser(
+    _add_server_subparser(
+        subparsers,
         'camera_server',
         aliases=['camera-server'],
-        help='run or manage the camera server',
+        help_text='run or manage the camera server',
+        server_key='camera_server',
+        with_profile=True,
     )
-    cs.add_argument('--host', help='host address to bind')
-    cs.add_argument('--port', type=int, help='port number')
-    cs.add_argument('--profile', help='startup profile name')
-    cs.add_argument('-b', '--background', action='store_true', help='run in the background')
-    cs.add_argument('-k', '--kill-port-process', action='store_true', help='kill the process using the port first')
-    cs.add_argument('--stop', action='store_true', help='stop the running server')
-    cs.add_argument('--autostart', choices=['on', 'off'], help='enable or disable user auto start on boot')
-    cs.set_defaults(func=lambda a: _handle_server_cli('camera_server', a))
-
-    # file_manager_server
-    fm = subparsers.add_parser(
+    _add_server_subparser(
+        subparsers,
         'file_manager_server',
         aliases=['file-manager-server'],
-        help='run or manage the file manager server',
+        help_text='run or manage the file manager server',
+        server_key='file_manager_server',
     )
-    fm.add_argument('--host', help='host address to bind')
-    fm.add_argument('--port', type=int, help='port number')
-    fm.add_argument('-f', '--foreground', action='store_true', help='run in the foreground (default: background)')
-    fm.add_argument('-k', '--kill-port-process', action='store_true', help='kill the process using the port first')
-    fm.add_argument('--stop', action='store_true', help='stop the running server')
-    fm.add_argument('--autostart', choices=['on', 'off'], help='enable or disable user auto start on boot')
-    fm.set_defaults(func=lambda a: _handle_server_cli('file_manager_server', a))
-
-    # labeler_server
-    lb = subparsers.add_parser(
+    _add_server_subparser(
+        subparsers,
         'labeler_server',
         aliases=['labeler-server'],
-        help='run or manage the labeler server',
+        help_text='run or manage the labeler server',
+        server_key='labeler_server',
     )
-    lb.add_argument('-b', '--background', action='store_true', help='run in the background')
-    lb.add_argument('-k', '--kill-port-process', action='store_true', help='kill the process using the port first')
-    lb.add_argument('--stop', action='store_true', help='stop the running server')
-    lb.add_argument('--autostart', choices=['on', 'off'], help='enable or disable user auto start on boot')
-    lb.set_defaults(func=lambda a: _handle_server_cli('labeler_server', a))
-
-    # frame_publisher_server
-    fp = subparsers.add_parser(
+    _add_server_subparser(
+        subparsers,
         'frame_publisher_server',
         aliases=['frame-publisher-server'],
-        help='run or manage the frame publisher server',
+        help_text='run or manage the frame publisher server',
+        server_key='frame_publisher_server',
     )
-    fp.add_argument('-b', '--background', action='store_true', help='run in the background')
-    fp.add_argument('-k', '--kill-port-process', action='store_true', help='kill the process using the port first')
-    fp.add_argument('--stop', action='store_true', help='stop the running server')
-    fp.add_argument('--autostart', choices=['on', 'off'], help='enable or disable user auto start on boot')
-    fp.set_defaults(func=lambda a: _handle_server_cli('frame_publisher_server', a))
 
     # environ
     env_p = subparsers.add_parser('environ', aliases=['env'], help='show environment variables')

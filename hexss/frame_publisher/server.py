@@ -455,7 +455,7 @@ es.onerror = () => {{}};
     return app
 
 
-def run():
+def run(host: Optional[str] = None, port: Optional[int] = None):
     from hexss.config import load_config
     cfg = load_config("frame_publisher_server", {
         "ipv4": "0.0.0.0",
@@ -463,8 +463,10 @@ def run():
         "fps": 30.0
     })
 
+    host = host or cfg.get("ipv4")
+    port = int(port or cfg.get("port"))
     app = build_app(fps=cfg.get("fps"))
-    uvicorn.run(app, host=cfg.get("ipv4"), port=cfg.get("port"))
+    uvicorn.run(app, host=host, port=port)
 
 
 if __name__ == "__main__":

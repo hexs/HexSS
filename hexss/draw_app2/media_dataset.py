@@ -224,9 +224,6 @@ if __name__ == '__main__':
 
 if __name__ == '__main__':
     from ultralytics import YOLO
-    from hexss.env import set_proxy
-
-    set_proxy()
 
     model = YOLO("export_result/model/m1-/weights/best.pt")
     yolo_classes = list(model.names.values())

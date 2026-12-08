@@ -364,7 +364,7 @@ def _file_manager_addr():
 
 def _labeler_addr():
     return _load_pyconfig_host_port(
-        Path.cwd() / 'config.py', '0.0.0.0', 2003, host_attr='ipv4', create_if_missing=False
+        hexss_dir / 'labeler/config.py', '0.0.0.0', 2003, host_attr='ipv4', create_if_missing=False
     )
 
 
@@ -526,11 +526,11 @@ def _start_labeler_server(background=False, kill=False, host=None, port=None):
         if is_port_listening('127.0.0.1', port, timeout=0.2):
             print(f"[*] Labeler Server is already listening on port {port}")
             return
-        code = f"from hexss.draw_app2.app import run; run(host={host!r}, port={port})"
+        code = f"from hexss.labeler.app import run; run(host={host!r}, port={port})"
         _spawn_background_server('Labeler server', code, 'labeler_server.log', host, port, '/')
         return
 
-    mod = importlib.import_module('hexss.draw_app2.app')
+    mod = importlib.import_module('hexss.labeler.app')
     mod.run(host=host, port=port)
 
 

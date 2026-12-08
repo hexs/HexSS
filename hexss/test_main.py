@@ -249,11 +249,11 @@ def test_start_labeler_and_frame_publisher_forward_host_port(monkeypatch):
     cli._start_frame_publisher_server(background=True, host="127.0.0.1", port=2604)
 
     assert fg_calls == [
-        ("hexss.draw_app2.app", "127.0.0.1", 2603),
+        ("hexss.labeler.app", "127.0.0.1", 2603),
         ("hexss.frame_publisher.server", "127.0.0.1", 2604),
     ]
     assert bg_calls == [
-        ("Labeler server", "from hexss.draw_app2.app import run; run(host='127.0.0.1', port=2603)", "127.0.0.1", 2603),
+        ("Labeler server", "from hexss.labeler.app import run; run(host='127.0.0.1', port=2603)", "127.0.0.1", 2603),
         ("Frame publisher server", "from hexss.frame_publisher.server import run; run(host='127.0.0.1', port=2604)", "127.0.0.1", 2604),
     ]
 

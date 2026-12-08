@@ -169,7 +169,7 @@ def ascend_path(path: Path, levels: int = 1) -> Path:
     return new_path
 
 
-def get_hexss_dir():
+def get_hexss_dir() -> Path:
     home_dir = Path.home()
     if platform.system() == "Windows":
         hexss_dir = home_dir / 'AppData' / 'Roaming' / 'hexss'

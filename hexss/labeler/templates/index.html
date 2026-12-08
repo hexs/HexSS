@@ -1,0 +1,464 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Labeler</title>
+
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <script src="https://unpkg.com/konva@9.2.0/konva.min.js"></script>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+
+<div id="container"></div>
+
+<div class="controls">
+    <div>
+        <div class="label-row">
+            <span class="panel-label">Media Source</span>
+            <div style="display:flex; align-items:center; gap:4px;">
+                <span id="mediaTypeBadge" class="media-badge">-</span>
+                <button id="btn-workspace" type="button" class="mini-icon-btn" title="Change media_source Folder">
+                    <i class="fa-regular fa-folder-open" style="font-size:0.7rem;"></i>
+                </button>
+                <button id="btn-upload" type="button" class="mini-icon-btn" title="Upload Images or Video">
+                    <i class="fa-solid fa-upload" style="font-size:0.7rem;"></i>
+                </button>
+            </div>
+        </div>
+        <div id="workspacePathText" class="workspace-path" title="">media_source</div>
+        <select id="mediaSelect" disabled>
+            <option>Loading...</option>
+        </select>
+    </div>
+
+    <div>
+        <div class="label-row">
+            <span class="panel-label">Detection Label</span>
+            <button id="btn-add-label" type="button" class="mini-icon-btn" title="Add New Label">+</button>
+        </div>
+        <select id="detectLabel" disabled>
+            <option>Loading...</option>
+        </select>
+        <div id="labelChips" class="label-chips"></div>
+    </div>
+
+    <div style="flex: 1; display: flex; flex-direction: column; overflow: hidden;">
+        <span class="panel-label">Annotations</span>
+        <div id="infoDisplay" class="info-section">
+            <div class="waiting-text">No annotations</div>
+        </div>
+    </div>
+</div>
+
+<div class="tool-panel">
+    <button id="btn-move" class="tool-btn active" onclick="setTool('move')" title="Move/Select (M)">
+        <i class="fa-solid fa-arrow-pointer"></i>
+    </button>
+    <button id="btn-rect" class="tool-btn" onclick="setTool('rect')" title="Draw Rectangle (R)">
+        <i class="fa-regular fa-square"></i>
+    </button>
+    <div class="tool-divider"></div>
+    <button id="btn-fit" class="tool-btn" title="Fit Image to Screen (F)">
+        <i class="fa-solid fa-expand"></i>
+    </button>
+    <button id="btn-autofit" class="tool-btn active" title="Auto-Fit on Frame Change">
+        <i class="fa-solid fa-crop-simple"></i>
+    </button>
+    <div class="tool-divider"></div>
+    <button id="btn-copy-prev" class="tool-btn" title="Copy Boxes from Previous Frame (C)">
+        <i class="fa-regular fa-copy"></i>
+    </button>
+    <button id="btn-undo" class="tool-btn" title="Undo (Ctrl+Z)" disabled>
+        <i class="fa-solid fa-rotate-left"></i>
+    </button>
+    <button id="btn-redo" class="tool-btn" title="Redo (Ctrl+Y)" disabled>
+        <i class="fa-solid fa-rotate-right"></i>
+    </button>
+</div>
+
+<div class="action-panel">
+
+    <div>
+        <span class="panel-label">DATASET EXPORT</span>
+        <div class="form-group" style="margin-bottom:8px;">
+            <input type="text" id="outputFolderName" placeholder="Folder Name (e.g. export_v1)" value="export_result">
+        </div>
+
+        <div class="btn-row">
+            <button id="btn-export-current" class="save-btn" style="flex:1; font-size: 0.8rem;">
+                <i class="fa-solid fa-file-export"></i> Current
+            </button>
+            <button id="btn-export-all" class="save-btn" style="flex:1; background-color: #d35400; font-size: 0.8rem;">
+                <i class="fa-solid fa-layer-group"></i> All
+            </button>
+        </div>
+
+        <div id="export-progress-container" class="progress-container" style="display:none;">
+            <div style="background:#444; height:8px; border-radius:4px; overflow:hidden; margin-bottom:5px;">
+                <div id="export-bar"
+                     style="width:0%; height:100%; background-color:#3498db; transition:width 0.3s;"></div>
+            </div>
+            <div style="display:flex; justify-content:space-between; font-size:0.75rem; color:#ccc; margin-bottom:5px;">
+                <span id="export-status-text">Idle</span>
+                <span id="export-percent">0%</span>
+            </div>
+            <button id="btn-export-stop" class="delete-btn-full" style="padding: 5px; font-size:0.8rem;">Stop Export
+            </button>
+        </div>
+    </div>
+
+    <div style="margin-top: 12px; border-top: 1px solid #444; padding-top: 12px;">
+        <div class="label-row">
+            <span class="panel-label">AI AUTO-PREDICT</span>
+            <button id="btn-refresh-models" type="button" class="mini-icon-btn" title="Refresh Models">
+                <i class="fa-solid fa-arrows-rotate" style="font-size:0.65rem;"></i>
+            </button>
+        </div>
+
+        <div class="form-group" style="margin-bottom: 6px;">
+            <select id="predictModel" style="font-size:0.8rem;">
+                <option value="yolo11m.pt">yolo11m.pt</option>
+            </select>
+        </div>
+
+        <div class="form-group" style="margin-bottom: 8px; display:flex; align-items:center; gap:6px;">
+            <label for="predictConf" style="margin:0; font-size:0.75rem; white-space:nowrap;">Conf</label>
+            <input type="number" id="predictConf" value="0.50" min="0.05" max="0.95" step="0.05" style="padding:5px 7px; font-size:0.8rem;">
+        </div>
+
+        <div class="btn-row" style="margin-bottom: 6px;">
+            <button id="btn-predict-frame" class="save-btn" style="flex:1; background-color: #2980b9; font-size: 0.78rem;" title="Predict Current Frame (Q)">
+                <i class="fa-solid fa-wand-magic-sparkles"></i> Frame
+            </button>
+            <button id="btn-predict-all" class="save-btn" style="flex:1; background-color: #16a085; font-size: 0.78rem;" title="Predict All Frames">
+                <i class="fa-solid fa-forward"></i> All
+            </button>
+        </div>
+
+        <div class="btn-row">
+            <button id="btn-accept-all" class="save-btn" style="flex:1; background-color: #27ae60; font-size: 0.75rem;" disabled title="Accept all predictions on current frame">
+                <i class="fa-solid fa-check-double"></i> Accept (0)
+            </button>
+            <button id="btn-clear-preds" class="cancel-btn" style="flex:0 0 auto; padding: 6px 10px; font-size: 0.75rem;" title="Clear predictions on current frame (Shift+Click clears all frames)">
+                Clear
+            </button>
+        </div>
+
+        <div id="predict-progress-container" class="progress-container" style="display:none; margin-top:8px;">
+            <div style="background:#444; height:8px; border-radius:4px; overflow:hidden; margin-bottom:5px;">
+                <div id="predict-bar"
+                     style="width:0%; height:100%; background-color:#2980b9; transition:width 0.3s;"></div>
+            </div>
+            <div style="display:flex; justify-content:space-between; font-size:0.75rem; color:#ccc; margin-bottom:5px;">
+                <span id="predict-status-text">Idle</span>
+                <span id="predict-percent">0%</span>
+            </div>
+            <button id="btn-predict-stop" class="delete-btn-full" style="padding: 5px; font-size:0.8rem;">
+                Stop Predict
+            </button>
+        </div>
+    </div>
+
+    <div style="margin-top: 12px; border-top: 1px solid #444; padding-top: 12px;">
+        <span class="panel-label">MODEL TRAINING</span>
+
+        <div class="btn-row" style="margin-bottom: 5px;">
+            <button id="btn-train-settings" class="tool-btn" style="width: 100%; gap: 8px; font-size: 0.9rem;"
+                    title="Config Training">
+                <i class="fa-solid fa-gear"></i> Configure
+            </button>
+        </div>
+
+        <button id="btn-train" class="save-btn" style="width:100%; background-color: #8e44ad;">
+            <i class="fa-solid fa-brain"></i> Start Training
+        </button>
+
+        <div id="train-progress-container" class="progress-container" style="display:none; margin-top:10px;">
+            <div style="background:#444; height:8px; border-radius:4px; overflow:hidden; margin-bottom:5px;">
+                <div id="train-bar"
+                     style="width:0%; height:100%; background-color:#9b59b6; transition:width 0.3s;"></div>
+            </div>
+
+            <div style="display:flex; justify-content:space-between; font-size:0.75rem; color:#ccc; margin-bottom:5px;">
+                <span id="train-status-text">Idle</span>
+                <span id="train-percent">0%</span>
+            </div>
+
+            <div class="btn-row">
+                <button id="btn-view-logs" class="tool-btn"
+                        style="width:100%; font-size:0.8rem; height:30px; border-radius:4px;">
+                    <i class="fa-solid fa-terminal"></i> Logs
+                </button>
+                <button id="btn-stop-train" class="delete-btn-full" style="padding: 5px; font-size:0.8rem;">
+                    Stop
+                </button>
+            </div>
+        </div>
+    </div>
+
+</div>
+
+<div class="timeline-panel">
+    <div class="timeline-content">
+        <div class="timeline-header">
+            <span id="frameStatus">Frame: 0 / 0</span>
+            <span id="annotatedCounter">Labeled: 0 / 0</span>
+        </div>
+        <div id="timelineTicks" class="timeline-ticks" title="Green = Labeled, Blue = Current"></div>
+        <input type="range" id="frameSlider" min="0" max="100" value="0" disabled>
+        <div class="timeline-controls">
+            <div class="tl-group">
+                <button id="btn-first" class="tl-btn" title="First Frame"><i class="fa-solid fa-backward-step"></i></button>
+                <button id="btn-prev" class="tl-btn" title="Previous Frame (Left / A)"><i class="fa-solid fa-chevron-left"></i></button>
+                <button id="btn-play" class="tl-btn" title="Play / Pause (P)"><i class="fa-solid fa-play"></i></button>
+                <select id="playSpeed" class="tl-select" title="Playback Speed">
+                    <option value="2">2 fps</option>
+                    <option value="5" selected>5 fps</option>
+                    <option value="10">10 fps</option>
+                    <option value="15">15 fps</option>
+                </select>
+                <button id="btn-next" class="tl-btn" title="Next Frame (Right / D)"><i class="fa-solid fa-chevron-right"></i></button>
+                <button id="btn-last" class="tl-btn" title="Last Frame"><i class="fa-solid fa-forward-step"></i></button>
+            </div>
+            <div class="tl-group">
+                <button id="btn-prev-unlabeled" class="tl-btn tl-text-btn" title="Previous Unlabeled (Shift+Left)">
+                    <i class="fa-solid fa-angles-left"></i> Unlabeled
+                </button>
+                <button id="btn-next-unlabeled" class="tl-btn tl-text-btn" title="Next Unlabeled (Shift+Right)">
+                    Unlabeled <i class="fa-solid fa-angles-right"></i>
+                </button>
+                <button id="btn-toggle-grid" class="tl-btn tl-text-btn" title="Frame List / Grid (G)">
+                    <i class="fa-solid fa-grip"></i> Frames
+                </button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<div id="context-menu" class="context-menu" style="display: none;">
+    <div class="menu-header">Edit Annotation</div>
+    <div class="menu-content">
+        <div class="form-group">
+            <label>ID</label>
+            <input type="text" id="ctx-box-id">
+        </div>
+        <div class="form-group">
+            <label>Label</label>
+            <select id="ctx-label-select"></select>
+        </div>
+        <div class="menu-actions">
+            <button class="save-btn" onclick="saveContextMenu()" style="flex:1;">Save</button>
+            <button class="delete-btn-full" onclick="deleteFromMenu()" style="flex:1;">Delete</button>
+            <button class="cancel-btn" onclick="closeContextMenu()">Cancel</button>
+        </div>
+    </div>
+</div>
+
+<div id="frame-grid-modal" class="modal-overlay" style="display: none;">
+    <div class="modal-content frame-grid-modal-content">
+        <div class="modal-header">
+            <span>Frames / Images Browser</span>
+            <button onclick="closeFrameGridModal()"
+                    style="background:none; border:none; color:white; cursor:pointer; font-size:1.2rem;">&times;
+            </button>
+        </div>
+        <div id="frame-grid-body" class="frame-grid-body"></div>
+        <div class="modal-footer">
+            <button onclick="closeFrameGridModal()" class="save-btn" style="background:#555;">Close</button>
+        </div>
+    </div>
+</div>
+
+<div id="train-modal" class="modal-overlay" style="display: none;">
+    <div class="modal-content">
+        <div class="modal-header">
+            <span>Training Logs</span>
+            <button onclick="closeTrainModal()"
+                    style="background:none; border:none; color:white; cursor:pointer; font-size:1.2rem;">&times;
+            </button>
+        </div>
+        <div id="train-logs-area" class="log-terminal">Waiting for logs...</div>
+        <div class="modal-footer">
+            <button onclick="closeTrainModal()" class="save-btn" style="background:#555;">Close</button>
+        </div>
+    </div>
+</div>
+
+<div id="settings-modal" class="modal-overlay" style="display:none;">
+    <div class="modal-content settings-content">
+        <div class="modal-header">
+            <span>Training Configuration</span>
+            <button class="close-btn" onclick="closeSettingsModal()"
+                    style="background:none; border:none; color:white; cursor:pointer; font-size:1.2rem;">&times;
+            </button>
+        </div>
+        <div class="modal-body" style="padding: 20px; overflow-y:auto;">
+
+            <div class="form-group" style="margin-bottom: 15px;">
+                <label style="display:block; color:#aaa; margin-bottom:5px; font-size:0.8rem;">Task</label>
+                <div style="display:flex; gap:10px;">
+                    <select id="cfg-detect" disabled
+                            style="opacity:0.6; flex:1; padding:8px; background:#333; color:white; border:1px solid #444; border-radius:4px;">
+                        <option>detect</option>
+                    </select>
+                    <select id="cfg-train" disabled
+                            style="opacity:0.6; flex:1; padding:8px; background:#333; color:white; border:1px solid #444; border-radius:4px;">
+                        <option>train</option>
+                    </select>
+                </div>
+            </div>
+
+            <div class="form-group" style="margin-bottom: 15px;">
+                <label style="display:block; color:#aaa; margin-bottom:5px; font-size:0.8rem;">Dataset YAML</label>
+                <input type="text" value="temp_data.yaml (auto-generated)" disabled
+                       style="opacity:0.6; font-family:monospace; width:100%;">
+            </div>
+
+            <hr style="border-color:#444; margin: 15px 0;">
+
+            <div class="form-group" style="margin-bottom: 15px;">
+                <label for="cfg-model" style="display:block; color:#ccc; margin-bottom:5px; font-size:0.9rem;">Model
+                    (.pt)</label>
+                <select id="cfg-model" style="width:100%;">
+                    <option value="yolo11n.pt">yolo11n.pt</option>
+                    <option value="yolo11m.pt">yolo11m.pt</option>
+                    <option value="yolo11l.pt">yolo11l.pt</option>
+                    <option value="yolo11x.pt">yolo11x.pt</option>
+                </select>
+            </div>
+
+            <div class="form-group" style="margin-bottom: 15px;">
+                <label for="cfg-epochs"
+                       style="display:block; color:#ccc; margin-bottom:5px; font-size:0.9rem;">Epochs</label>
+                <input type="number" id="cfg-epochs" value="100" min="1">
+            </div>
+
+            <div class="form-group" style="margin-bottom: 15px;">
+                <label for="cfg-imgsz" style="display:block; color:#ccc; margin-bottom:5px; font-size:0.9rem;">Image
+                    Size (imgsz)</label>
+                <input type="number" id="cfg-imgsz" value="640" step="32">
+            </div>
+        </div>
+        <div class="modal-footer">
+            <button class="cancel-btn" onclick="closeSettingsModal()" style="margin-right:10px;">Cancel</button>
+            <button id="btn-save-settings" class="save-btn">Save Config</button>
+        </div>
+    </div>
+</div>
+
+<div id="workspace-modal" class="modal-overlay" style="display: none;">
+    <div class="modal-content workspace-modal-content">
+        <div class="modal-header">
+            <span>Workspace / Media Source Folder</span>
+            <button onclick="closeWorkspaceModal()"
+                    style="background:none; border:none; color:white; cursor:pointer; font-size:1.2rem;">&times;
+            </button>
+        </div>
+        <div class="modal-body" style="padding: 16px; overflow-y:auto; display:flex; flex-direction:column; gap:12px;">
+            <div class="form-group" style="margin-bottom:0;">
+                <label>Current media_source path</label>
+                <div style="display:flex; gap:6px;">
+                    <input type="text" id="ws-media-dir-input" placeholder="Path to media_source folder">
+                    <button id="btn-ws-browse-go" type="button" class="tl-btn" title="Open in Browser">Browse</button>
+                </div>
+            </div>
+
+            <div class="form-group" style="margin-bottom:0;">
+                <label>Recent folders</label>
+                <select id="ws-recent-select"></select>
+            </div>
+
+            <div class="ws-browser">
+                <div class="ws-browser-bar">
+                    <button id="btn-ws-up" type="button" class="tl-btn" title="Parent Folder">
+                        <i class="fa-solid fa-arrow-up"></i>
+                    </button>
+                    <button id="btn-ws-roots" type="button" class="tl-btn" title="Drives & Quick Paths">
+                        <i class="fa-solid fa-hard-drive"></i>
+                    </button>
+                    <span id="ws-browse-current" class="ws-browse-current">Select a location</span>
+                </div>
+                <div id="ws-browse-list" class="ws-browse-list"></div>
+            </div>
+
+            <div style="font-size:0.75rem; color:#888;">
+                YOLO_detect output: <span id="ws-yolo-dir-text" style="color:#bbb; font-family:monospace;">-</span>
+            </div>
+        </div>
+        <div class="modal-footer" style="gap:8px;">
+            <button class="cancel-btn" onclick="closeWorkspaceModal()" style="flex:0 0 auto; padding:8px 16px;">Cancel</button>
+            <button id="btn-ws-apply" class="save-btn">Use This Folder</button>
+        </div>
+    </div>
+</div>
+
+<div id="upload-modal" class="modal-overlay" style="display: none;">
+    <div class="modal-content upload-modal-content">
+        <div class="modal-header">
+            <span>Upload Images or Video</span>
+            <button onclick="closeUploadModal()"
+                    style="background:none; border:none; color:white; cursor:pointer; font-size:1.2rem;">&times;
+            </button>
+        </div>
+        <div class="modal-body" style="padding: 16px; overflow-y:auto; display:flex; flex-direction:column; gap:12px;">
+            <div id="upload-dropzone" class="upload-dropzone">
+                <i class="fa-solid fa-cloud-arrow-up" style="font-size:2rem; color:#3498db; margin-bottom:8px;"></i>
+                <div style="font-weight:600; margin-bottom:4px;">Drag & Drop images or video files here</div>
+                <div style="font-size:0.78rem; color:#999; margin-bottom:10px;">
+                    Images will be grouped into a directory; videos are saved directly in media_source.
+                </div>
+                <div style="display:flex; gap:8px; flex-wrap:wrap; justify-content:center;">
+                    <button id="btn-pick-images" type="button" class="tl-btn tl-text-btn">
+                        <i class="fa-regular fa-images"></i> Select Images
+                    </button>
+                    <button id="btn-pick-folder" type="button" class="tl-btn tl-text-btn">
+                        <i class="fa-regular fa-folder"></i> Select Image Folder
+                    </button>
+                    <button id="btn-pick-video" type="button" class="tl-btn tl-text-btn">
+                        <i class="fa-solid fa-film"></i> Select Video
+                    </button>
+                </div>
+                <input type="file" id="inp-upload-images" accept="image/*" multiple style="display:none;">
+                <input type="file" id="inp-upload-folder" webkitdirectory directory multiple style="display:none;">
+                <input type="file" id="inp-upload-video" accept="video/*,.mp4,.avi,.mkv,.mov,.wmv,.m4v" multiple style="display:none;">
+            </div>
+
+            <div id="upload-summary" style="font-size:0.82rem; color:#ccc;">No files selected</div>
+
+            <div id="upload-folder-group" class="form-group" style="margin-bottom:0; display:none;">
+                <label for="upload-target-dir">Target Image Directory Name (inside media_source)</label>
+                <input type="text" id="upload-target-dir" list="upload-existing-dirs" placeholder="e.g. batch_01">
+                <datalist id="upload-existing-dirs"></datalist>
+            </div>
+
+            <div class="form-group" style="margin-bottom:0;">
+                <label for="upload-conflict">If file already exists</label>
+                <select id="upload-conflict">
+                    <option value="rename" selected>Rename automatically (e.g. img_1.png)</option>
+                    <option value="overwrite">Overwrite existing file</option>
+                    <option value="skip">Skip existing file</option>
+                </select>
+            </div>
+
+            <div id="upload-progress-container" class="progress-container" style="display:none; margin-top:0;">
+                <div style="background:#444; height:8px; border-radius:4px; overflow:hidden; margin-bottom:5px;">
+                    <div id="upload-bar" style="width:0%; height:100%; background-color:#27ae60; transition:width 0.2s;"></div>
+                </div>
+                <div style="display:flex; justify-content:space-between; font-size:0.75rem; color:#ccc;">
+                    <span id="upload-status-text">Uploading...</span>
+                    <span id="upload-percent">0%</span>
+                </div>
+            </div>
+        </div>
+        <div class="modal-footer" style="gap:8px;">
+            <button class="cancel-btn" onclick="closeUploadModal()" style="flex:0 0 auto; padding:8px 16px;">Cancel</button>
+            <button id="btn-upload-start" class="save-btn" disabled>Start Upload</button>
+        </div>
+    </div>
+</div>
+
+<script type="module" src="{{ url_for('static', filename='js/main.js') }}"></script>
+</body>
+</html>

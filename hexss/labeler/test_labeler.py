@@ -1,0 +1,445 @@
+import io
+import json
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import cv2
+import numpy as np
+
+import hexss
+from hexss.labeler import detect_predict
+from hexss.labeler.app import app, switch_media_dir
+from hexss.labeler.config import (
+    DEFAULT_MEDIA_DIR,
+    DEFAULT_YOLO_DIR,
+    build_runtime_data_store,
+)
+from hexss.labeler.export_dataset import convert_to_detection_datasets
+from hexss.labeler.media_dataset import MediaDataset, get_media_list, resolve_annotation_path
+from hexss.pyconfig import Config
+
+
+def _write_test_image(path: Path, color=(0, 255, 0), size=(64, 48)) -> None:
+    img = np.zeros((size[1], size[0], 3), dtype=np.uint8)
+    img[:] = color
+    ext = path.suffix if path.suffix else '.png'
+    ok, buf = cv2.imencode(ext, img)
+    assert ok, f"Failed to encode {path}"
+    path.write_bytes(buf.tobytes())
+
+
+def _write_test_video(path: Path, num_frames: int = 5, size=(64, 48)) -> None:
+    fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+    writer = cv2.VideoWriter(str(path), fourcc, 10.0, size)
+    assert writer.isOpened(), "VideoWriter failed to open"
+    try:
+        for i in range(num_frames):
+            frame = np.full((size[1], size[0], 3), i * 40, dtype=np.uint8)
+            writer.write(frame)
+    finally:
+        writer.release()
+
+
+class TestDrawApp2(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.media_dir = self.root / 'media_source'
+        self.yolo_dir = self.root / 'YOLO_detect'
+        self.media_dir.mkdir(parents=True)
+
+        # Valid image dir with mixed extensions and numeric names
+        self.img_dir = self.media_dir / 'cam.v2'
+        self.img_dir.mkdir()
+        _write_test_image(self.img_dir / 'frame_10.PNG', color=(10, 20, 30))
+        _write_test_image(self.img_dir / 'frame_2.jpg', color=(40, 50, 60))
+        _write_test_image(self.img_dir / 'frame_1.webp', color=(70, 80, 90))
+
+        # Empty dir and *_detections dir (should be ignored)
+        (self.media_dir / 'empty_dir').mkdir()
+        det_dir = self.media_dir / 'cam.v2_detections'
+        det_dir.mkdir()
+        _write_test_image(det_dir / 'ignored.png')
+
+        # Video + colliding directory name
+        self.video_path = self.media_dir / 'clip.mp4'
+        _write_test_video(self.video_path, num_frames=4)
+        self.colliding_dir = self.media_dir / 'clip'
+        self.colliding_dir.mkdir()
+        _write_test_image(self.colliding_dir / 'a.png')
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_get_media_list_filters_and_sorts(self):
+        items = get_media_list(self.media_dir)
+        self.assertEqual(items, ['cam.v2', 'clip', 'clip.mp4'])
+
+    def test_resolve_annotation_path_avoids_collisions(self):
+        self.assertEqual(resolve_annotation_path(self.img_dir), self.media_dir / 'cam.v2.json')
+        self.assertEqual(resolve_annotation_path(self.video_path), self.media_dir / 'clip.json')
+        self.assertEqual(resolve_annotation_path(self.colliding_dir), self.media_dir / 'clip_dir.json')
+
+    def test_image_dir_dataset_operations_and_concurrency(self):
+        ds = MediaDataset(self.img_dir)
+        self.assertEqual(ds.media_type, 'dir')
+        self.assertEqual(ds.get_frame_keys(), ['frame_1.webp', 'frame_2.jpg', 'frame_10.PNG'])
+
+        raw, mime = ds.get_image_bytes('frame_2.jpg')
+        self.assertEqual(mime, 'image/jpeg')
+        self.assertGreater(len(raw), 0)
+
+        # Clamping & CRUD
+        clamped = ds.update_box('frame_1.webp', 'box.1', [1.2, -0.1, 0.5, 0.5], detection_label='car')
+        self.assertGreaterEqual(clamped[0], 0.0)
+        self.assertLessEqual(clamped[0], 1.0)
+        self.assertGreaterEqual(clamped[1], 0.0)
+
+        ds.rename_box('frame_1.webp', 'box.1', 'box.1/renamed')
+        ann = ds.get_annotation('frame_1.webp')
+        self.assertIn('box.1/renamed', ann['boxes'])
+        self.assertEqual(ann['boxes']['box.1/renamed']['detection']['label'], 'car')
+
+        ds.remove_box('frame_1.webp', 'box.1/renamed')
+        self.assertEqual(ds.get_annotated_frame_keys(), [])
+
+        # Concurrent writes
+        def worker(idx):
+            ds.update_box('frame_2.jpg', f'b_{idx}', [0.5, 0.5, 0.2, 0.2], detection_label='person')
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(10)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        saved = json.loads(ds.annotation_path.read_text(encoding='utf-8'))
+        self.assertEqual(len(saved['frame_2.jpg']['boxes']), 10)
+        ds.release()
+
+    def test_video_dataset_read_and_seek(self):
+        ds = MediaDataset(self.video_path)
+        self.assertEqual(ds.media_type, 'video')
+        keys = ds.get_frame_keys()
+        self.assertEqual(keys, ['0', '1', '2', '3'])
+
+        # Out-of-order seek then sequential read
+        f2 = ds.read_frame('2')
+        self.assertIsNotNone(f2)
+        f3 = ds.read_frame('3')
+        self.assertIsNotNone(f3)
+        raw, mime = ds.get_image_bytes('0')
+        self.assertEqual(mime, 'image/jpeg')
+        self.assertGreater(len(raw), 0)
+        ds.release()
+
+    def test_export_dataset_no_double_extension(self):
+        ds = MediaDataset(self.img_dir)
+        ds.update_box('frame_1.webp', 'b1', [0.5, 0.5, 0.2, 0.2], detection_label='obj')
+        ds.release()
+
+        out_dir = self.yolo_dir / 'my_export'
+        progress = {'status': 'idle', 'result': {'percent': 0, 'message': ''}}
+        convert_to_detection_datasets([self.img_dir], out_dir, valid_ratio=0.0, workers=2, progress_data=progress)
+
+        self.assertEqual(progress['status'], 'completed')
+        imgs = list((out_dir / 'datasets' / 'train' / 'images').glob('*.png'))
+        lbls = list((out_dir / 'datasets' / 'train' / 'labels').glob('*.txt'))
+        self.assertEqual(len(imgs), 1)
+        self.assertEqual(len(lbls), 1)
+        self.assertFalse(imgs[0].name.endswith('.webp.png'))
+        self.assertEqual(imgs[0].stem, lbls[0].stem)
+        cfg = json.loads((out_dir / 'config.json').read_text(encoding='utf-8'))
+        self.assertEqual(cfg['names'], ['obj'])
+
+    def test_flask_api_endpoints(self):
+        app.config['data'] = {
+            'media_dir': self.media_dir,
+            'yolo_dir': self.yolo_dir,
+            'media': None,
+            'export_dataset': {'status': 'idle', 'threading': None, 'parameters': {}, 'result': {'percent': 0, 'message': ''}},
+            'training': {'status': 'idle', 'threading': None, 'process': None, 'parameters': {}, 'result': {'percent': 0, 'message': ''}},
+        }
+        client = app.test_client()
+
+        res = client.get('/')
+        self.assertEqual(res.status_code, 200)
+
+        res = client.get('/api/get_media_list')
+        self.assertEqual(res.get_json(), ['cam.v2', 'clip', 'clip.mp4'])
+
+        # Traversal rejection
+        res = client.get('/api/set_media?source=../secret')
+        self.assertEqual(res.status_code, 400)
+
+        res = client.get('/api/set_media?source=cam.v2')
+        self.assertEqual(res.status_code, 200)
+        body = res.get_json()
+        self.assertEqual(body['media_type'], 'dir')
+        self.assertEqual(body['frame_keys'], ['frame_1.webp', 'frame_2.jpg', 'frame_10.PNG'])
+
+        # Stateless image fetch
+        img_res = client.get('/api/get_image?source=cam.v2&frame_key=frame_1.webp')
+        self.assertEqual(img_res.status_code, 200)
+        self.assertEqual(img_res.mimetype, 'image/webp')
+
+        # Box CRUD + batch set
+        res = client.post('/api/update_box', json={
+            'source': 'cam.v2',
+            'frame_key': 'frame_1.webp',
+            'box_id': 'b1',
+            'xywhn': [0.5, 0.5, 0.3, 0.3],
+            'detection_label': 'widget'
+        })
+        self.assertEqual(res.status_code, 200)
+
+        res = client.post('/api/set_frame_boxes', json={
+            'source': 'cam.v2',
+            'frame_key': 'frame_2.jpg',
+            'boxes': {'b2': {'xywhn': [0.4, 0.4, 0.2, 0.2], 'detection': {'label': 'widget'}}}
+        })
+        self.assertEqual(res.status_code, 200)
+
+        # Export using folder_name
+        res = client.post('/api/detect/export_dataset/start', json={
+            'folder_name': 'exp_test',
+            'all': False,
+            'source': 'cam.v2'
+        })
+        self.assertEqual(res.status_code, 200)
+        for _ in range(40):
+            if app.config['data']['export_dataset']['status'] in ('completed', 'error'):
+                break
+            time.sleep(0.05)
+        self.assertEqual(app.config['data']['export_dataset']['status'], 'completed')
+        self.assertTrue((self.yolo_dir / 'exp_test' / 'config.json').exists())
+
+        # Training error on missing dataset sets training['status'] == 'error'
+        res = client.post('/api/detect/training/start', json={'folder_name': 'does_not_exist'})
+        self.assertEqual(res.status_code, 200)
+        for _ in range(40):
+            if app.config['data']['training']['status'] in ('error', 'completed'):
+                break
+            time.sleep(0.05)
+        self.assertEqual(app.config['data']['training']['status'], 'error')
+
+    def test_predict_models_resolution_and_api(self):
+        weights_dir = self.yolo_dir / 'exp_test' / 'model' / 'train' / 'weights'
+        weights_dir.mkdir(parents=True)
+        best_pt = weights_dir / 'best.pt'
+        last_pt = weights_dir / 'last.pt'
+        best_pt.write_bytes(b'fake-weights')
+        last_pt.write_bytes(b'fake-weights')
+
+        models = detect_predict.list_available_models(self.yolo_dir)
+        self.assertEqual(models[0], 'exp_test/model/train/weights/best.pt')
+        self.assertIn('yolo11m.pt', models)
+
+        self.assertEqual(detect_predict.resolve_model_path('yolo11n.pt', self.yolo_dir), 'yolo11n.pt')
+        self.assertEqual(
+            Path(detect_predict.resolve_model_path('exp_test/model/train/weights/best.pt', self.yolo_dir)),
+            best_pt.resolve(),
+        )
+        with self.assertRaises(ValueError):
+            detect_predict.resolve_model_path('../outside.pt', self.yolo_dir)
+
+        class _FakeTensor:
+            def __init__(self, arr):
+                self._arr = np.array(arr, dtype=np.float32)
+
+            def cpu(self):
+                return self
+
+            def numpy(self):
+                return self._arr
+
+        class _FakeBox:
+            def __init__(self):
+                self.xywhn = _FakeTensor([[0.5, 0.5, 0.25, 0.3]])
+                self.conf = _FakeTensor([0.88])
+                self.cls = _FakeTensor([0])
+
+        class _FakeResult:
+            names = {0: 'car'}
+            boxes = [_FakeBox()]
+
+        class _FakeYOLO:
+            def predict(self, *args, **kwargs):
+                return [_FakeResult()]
+
+        app.config['data'] = {
+            'media_dir': self.media_dir,
+            'yolo_dir': self.yolo_dir,
+            'media': None,
+            'export_dataset': {'status': 'idle', 'threading': None, 'parameters': {}, 'result': {'percent': 0, 'message': ''}},
+            'training': {'status': 'idle', 'threading': None, 'process': None, 'parameters': {}, 'result': {'percent': 0, 'message': ''}},
+            'predict': {'status': 'idle', 'threading': None, 'parameters': {}, 'result': {'percent': 0, 'processed': 0, 'total': 0, 'message': ''}},
+        }
+        client = app.test_client()
+
+        res = client.get('/api/detect/predict/models')
+        self.assertEqual(res.status_code, 200)
+        self.assertIn('exp_test/model/train/weights/best.pt', res.get_json()['models'])
+
+        with patch.object(detect_predict, 'load_yolo_model', return_value=_FakeYOLO()):
+            res = client.post('/api/detect/predict/start', json={
+                'source': 'cam.v2',
+                'model': 'exp_test/model/train/weights/best.pt',
+                'conf': 0.4,
+                'mode': 'all',
+                'frame_key': 'frame_2.jpg',
+                'overwrite': True,
+            })
+            self.assertEqual(res.status_code, 200)
+            for _ in range(40):
+                if app.config['data']['predict']['status'] in ('completed', 'error'):
+                    break
+                time.sleep(0.05)
+            self.assertEqual(app.config['data']['predict']['status'], 'completed')
+
+        # Frame update should include detections
+        res = client.get('/api/update_frame?source=cam.v2&frame_key=frame_2.jpg')
+        self.assertEqual(res.status_code, 200)
+        boxes = res.get_json()['annotation']['detections']['result']['boxes']
+        self.assertEqual(len(boxes), 1)
+        self.assertEqual(boxes[0]['label'], 'car')
+
+        # Dismiss single box then clear remaining
+        res = client.post('/api/detect/predict/dismiss', json={
+            'source': 'cam.v2',
+            'frame_key': 'frame_2.jpg',
+            'index': 0,
+        })
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.get_json()['remaining'], [])
+
+        res = client.post('/api/detect/predict/clear', json={'source': 'cam.v2'})
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.get_json()['removed'], 2)
+
+    def test_workspace_switch_config_persistence_and_upload(self):
+        self.assertEqual(DEFAULT_MEDIA_DIR, Path(hexss.hexss_dir) / 'labeler' / 'media_source')
+        self.assertEqual(DEFAULT_YOLO_DIR, Path(hexss.hexss_dir) / 'labeler' / 'YOLO_detect')
+
+        cfg_path = self.root / 'labeler' / 'config.py'
+        cfg = Config(cfg_path, f"""
+ipv4 = '0.0.0.0'
+port = 2003
+open_browser = False
+media_dir = {str(self.media_dir)!r}
+yolo_dir = {str(self.yolo_dir)!r}
+recent_media_dirs = [{str(self.media_dir)!r}]
+allow_remote_dir_change = False
+max_upload_mb = 2048
+""")
+        runtime = build_runtime_data_store(
+            media_dir=self.media_dir,
+            yolo_dir=self.yolo_dir,
+            recent_media_dirs=cfg.recent_media_dirs,
+            allow_remote_dir_change=False,
+            cfg=cfg,
+        )
+        app.config['data'] = runtime
+        client = app.test_client()
+
+        # Load a media source first so cache is populated
+        res = client.get('/api/set_media?source=cam.v2')
+        self.assertEqual(res.status_code, 200)
+        self.assertIsNotNone(runtime['media'])
+
+        # Remote client should be blocked from switching media_dir or browsing
+        res = client.post(
+            '/api/workspace/set_media_dir',
+            json={'media_dir': str(self.root / 'other_media')},
+            environ_base={'REMOTE_ADDR': '192.168.1.55'},
+        )
+        self.assertEqual(res.status_code, 403)
+        res = client.get('/api/workspace/browse', environ_base={'REMOTE_ADDR': '192.168.1.55'})
+        self.assertEqual(res.status_code, 403)
+
+        # Busy background job should block switching with 409
+        runtime['export_dataset']['status'] = 'running'
+        res = client.post('/api/workspace/set_media_dir', json={'media_dir': str(self.root / 'other_media')})
+        self.assertEqual(res.status_code, 409)
+        runtime['export_dataset']['status'] = 'idle'
+
+        # Local switch succeeds, releases old media, and persists to Config
+        new_media_dir = self.root / 'other_media'
+        res = client.post('/api/workspace/set_media_dir', json={'media_dir': str(new_media_dir)})
+        self.assertEqual(res.status_code, 200)
+        body = res.get_json()
+        self.assertEqual(Path(body['media_dir']), new_media_dir.resolve())
+        self.assertIsNone(runtime['media'])
+        self.assertEqual(Path(cfg.media_dir), new_media_dir.resolve())
+        self.assertIn(str(new_media_dir.resolve()), cfg.recent_media_dirs)
+
+        # Browse endpoint lists drives & directories
+        res = client.get(f'/api/workspace/browse?path={self.root}')
+        self.assertEqual(res.status_code, 200)
+        dir_names = [d['name'] for d in res.get_json()['dirs']]
+        self.assertIn('other_media', dir_names)
+
+        # Image upload without target_dir should fail
+        tmp_img = self.root / 'seed.png'
+        _write_test_image(tmp_img)
+        img_bytes = tmp_img.read_bytes()
+
+        res = client.post(
+            '/api/media/upload',
+            data={'files': (io.BytesIO(img_bytes), 'pic.png'), 'mode': 'auto'},
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(res.status_code, 400)
+
+        # Image upload with Unicode filename into a target_dir + conflict rename
+        res = client.post(
+            '/api/media/upload',
+            data={
+                'files': [
+                    (io.BytesIO(img_bytes), '../../ทดสอบ_01.png'),
+                    (io.BytesIO(img_bytes), 'ทดสอบ_01.png'),
+                ],
+                'mode': 'images',
+                'target_dir': 'ชุดภาพ_01',
+                'conflict': 'rename',
+            },
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(res.status_code, 200)
+        up = res.get_json()
+        self.assertEqual(up['suggested_source'], 'ชุดภาพ_01')
+        self.assertEqual(up['saved'], ['ชุดภาพ_01/ทดสอบ_01.png', 'ชุดภาพ_01/ทดสอบ_01_1.png'])
+        self.assertIn('ชุดภาพ_01', up['media_list'])
+
+        # Video upload directly into media_dir
+        vid_tmp = self.root / 'upload_clip.mp4'
+        _write_test_video(vid_tmp, num_frames=3)
+        res = client.post(
+            '/api/media/upload',
+            data={'files': (io.BytesIO(vid_tmp.read_bytes()), 'upload_clip.mp4'), 'mode': 'video'},
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(res.status_code, 200)
+        v_up = res.get_json()
+        self.assertEqual(v_up['suggested_source'], 'upload_clip.mp4')
+        self.assertIn('upload_clip.mp4', v_up['media_list'])
+        self.assertTrue((new_media_dir / 'upload_clip.mp4').is_file())
+
+        # Unsupported extension rejected
+        res = client.post(
+            '/api/media/upload',
+            data={'files': (io.BytesIO(b'hello'), 'script.exe'), 'mode': 'auto'},
+            content_type='multipart/form-data',
+        )
+        self.assertEqual(res.status_code, 400)
+
+        # Switch back so cleanup releases everything cleanly
+        switch_media_dir(runtime, self.media_dir)
+
+
+if __name__ == '__main__':
+    unittest.main()

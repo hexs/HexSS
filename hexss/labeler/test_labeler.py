@@ -161,8 +161,18 @@ class TestDrawApp2(unittest.TestCase):
             'media_dir': self.media_dir,
             'yolo_dir': self.yolo_dir,
             'media': None,
-            'export_dataset': {'status': 'idle', 'threading': None, 'parameters': {}, 'result': {'percent': 0, 'message': ''}},
-            'training': {'status': 'idle', 'threading': None, 'process': None, 'parameters': {}, 'result': {'percent': 0, 'message': ''}},
+            'export_dataset': {
+                'status': 'idle',
+                'threading': None,
+                'parameters': {},
+                'result': {'percent': 0, 'message': ''}
+            },
+            'training': {
+                'status': 'idle',
+                'threading': None,
+                'process': None, 'parameters': {},
+                'result': {'percent': 0, 'message': ''}
+            },
         }
         client = app.test_client()
 
@@ -275,9 +285,24 @@ class TestDrawApp2(unittest.TestCase):
             'media_dir': self.media_dir,
             'yolo_dir': self.yolo_dir,
             'media': None,
-            'export_dataset': {'status': 'idle', 'threading': None, 'parameters': {}, 'result': {'percent': 0, 'message': ''}},
-            'training': {'status': 'idle', 'threading': None, 'process': None, 'parameters': {}, 'result': {'percent': 0, 'message': ''}},
-            'predict': {'status': 'idle', 'threading': None, 'parameters': {}, 'result': {'percent': 0, 'processed': 0, 'total': 0, 'message': ''}},
+            'export_dataset': {
+                'status': 'idle', 'threading': None,
+                'parameters': {},
+                'result': {'percent': 0, 'message': ''}
+            },
+            'training': {
+                'status': 'idle',
+                'threading': None,
+                'process': None,
+                'parameters': {},
+                'result': {'percent': 0, 'message': ''}
+            },
+            'predict': {
+                'status': 'idle',
+                'threading': None,
+                'parameters': {},
+                'result': {'percent': 0, 'processed': 0, 'total': 0, 'message': ''}
+            },
         }
         client = app.test_client()
 
@@ -439,6 +464,113 @@ max_upload_mb = 2048
 
         # Switch back so cleanup releases everything cleanly
         switch_media_dir(runtime, self.media_dir)
+
+    def test_augmentation_exact_and_affine_math(self):
+        from hexss.labeler import augmentation as aug
+
+        # Non-square image (W=120, H=80) with a pure red target rectangle
+        w, h = 120, 80
+        img = np.zeros((h, w, 3), dtype=np.uint8)
+        x1, x2, y1, y2 = 24, 60, 16, 52
+        img[y1:y2, x1:x2] = (0, 0, 255)
+        orig_boxes = [(0, [(x1 + x2) / 2 / w, (y1 + y2) / 2 / h, (x2 - x1) / w, (y2 - y1) / h])]
+
+        def red_bbox(bgr):
+            ih, iw = bgr.shape[:2]
+            ys, xs = np.where((bgr[:, :, 2] > 200) & (bgr[:, :, 0] < 50))
+            xmin, xmax = float(xs.min()), float(xs.max() + 1)
+            ymin, ymax = float(ys.min()), float(ys.max() + 1)
+            return [(xmin + xmax) / 2 / iw, (ymin + ymax) / 2 / ih, (xmax - xmin) / iw, (ymax - ymin) / ih]
+
+        # Lossless Flip & 90° Rotate must match exact transformed red pixels
+        for hf in (False, True):
+            for vf in (False, True):
+                im_f, bx_f = aug.apply_flip(img, orig_boxes, hflip=hf, vflip=vf)
+                np.testing.assert_allclose(bx_f[0][1], red_bbox(im_f), atol=1e-6)
+
+        for mode in ('cw', 'ccw', '180'):
+            im_r, bx_r = aug.apply_rotate90(img, orig_boxes, mode)
+            np.testing.assert_allclose(bx_r[0][1], red_bbox(im_r), atol=1e-6)
+
+        # Combined Rotation + Shear must stay within [0, 1] and enclose the warped target
+        im_aff, bx_aff = aug.apply_affine_and_boxes(img, orig_boxes, angle_deg=25.0, shear_x_deg=12.0, shear_y_deg=-8.0)
+        self.assertEqual(im_aff.shape, img.shape)
+        self.assertEqual(len(bx_aff), 1)
+        for v in bx_aff[0][1]:
+            self.assertGreaterEqual(v, 0.0)
+            self.assertLessEqual(v, 1.0)
+
+        # Brightness direction flags
+        base_gray = np.full((32, 32, 3), 120, dtype=np.uint8)
+        self.assertGreater(aug.apply_photometric(base_gray, brightness_delta=40).mean(), base_gray.mean())
+        self.assertLess(aug.apply_photometric(base_gray, brightness_delta=-40).mean(), base_gray.mean())
+
+    def test_export_dataset_with_augmentation_no_valid_leakage(self):
+        ds = MediaDataset(self.img_dir)
+        for fk in ds.get_frame_keys():
+            ds.update_box(fk, 'b1', [0.5, 0.5, 0.3, 0.3], detection_label='obj')
+        ds.release()
+
+        out_dir = self.yolo_dir / 'aug_export'
+        progress = {'status': 'idle', 'result': {'percent': 0, 'message': ''}}
+        aug_cfg = {
+            'enabled': True,
+            'outputs_per_example': 3,
+            'flip': {'horizontal': True, 'vertical': True},
+            'rotate90': {'clockwise': True, 'counter_clockwise': True, 'upside_down': True},
+            'rotation': {'deg': 20},
+            'shear': {'horizontal': 10, 'vertical': 10},
+            'saturation': {'percent': 40},
+            'exposure': {'percent': 30},
+            'brightness': {'percent': 25, 'brighten': True, 'darken': True},
+            'hue': {'deg': 30},
+        }
+        convert_to_detection_datasets(
+            [self.img_dir],
+            out_dir,
+            valid_ratio=0.34,
+            workers=2,
+            progress_data=progress,
+            augmentation=aug_cfg,
+        )
+        self.assertEqual(progress['status'], 'completed')
+
+        val_imgs = list((out_dir / 'datasets' / 'valid' / 'images').glob('*.png'))
+        train_imgs = list((out_dir / 'datasets' / 'train' / 'images').glob('*.png'))
+        self.assertGreaterEqual(len(val_imgs), 1)
+        # Valid set must never contain `_aug` files
+        for p in val_imgs:
+            self.assertNotIn('_aug', p.stem)
+
+        train_aug = [p for p in train_imgs if '_aug' in p.stem]
+        self.assertGreater(len(train_aug), 0)
+
+    def test_export_preview_endpoint(self):
+        runtime = build_runtime_data_store(media_dir=self.media_dir, yolo_dir=self.yolo_dir)
+        app.config['data'] = runtime
+        client = app.test_client()
+
+        client.post('/api/update_box', json={
+            'source': 'cam.v2',
+            'frame_key': 'frame_1.webp',
+            'box_id': 'b1',
+            'xywhn': [0.5, 0.5, 0.4, 0.4],
+            'detection_label': 'part',
+        })
+        res = client.post('/api/detect/export_dataset/preview', json={
+            'source': 'cam.v2',
+            'frame_key': 'frame_1.webp',
+            'augmentation': {
+                'enabled': True,
+                'rotation': {'deg': 25},
+                'hue': {'deg': 45},
+            },
+        })
+        self.assertEqual(res.status_code, 200)
+        body = res.get_json()
+        self.assertEqual(body['status'], 'success')
+        self.assertTrue(body['image'].startswith('data:image/jpeg;base64,'))
+        self.assertEqual(body['box_count'], 1)
 
 
 if __name__ == '__main__':

@@ -1,5 +1,5 @@
-import { CONFIG, getColorForLabel } from './config.js';
-import { state, dom, isFetching, setFetching, newAbortController, abortPendingFetch } from './state.js';
+import {CONFIG, getColorForLabel} from './config.js';
+import {state, dom, isFetching, setFetching, newAbortController, abortPendingFetch} from './state.js';
 import * as api from './api.js';
 import * as canvas from './canvas.js';
 import * as ui from './ui.js';
@@ -168,7 +168,7 @@ async function convertPredictionToBox(predData, predIdx = null) {
     const newId = nextBoxId();
     const label = predData.label || getActiveLabel();
     const fk = state.frameKeys[state.currentIndex];
-    state.annotations[newId] = { xywhn: predData.xywhn, detection: { label } };
+    state.annotations[newId] = {xywhn: predData.xywhn, detection: {label}};
     try {
         await api.postUpdateBox({
             source: state.source,
@@ -190,7 +190,7 @@ async function convertPredictionToBox(predData, predIdx = null) {
         }
         pushUndoSnapshot(prevSnapshot);
         syncAnnotatedKeyStatus(fk);
-        ui.updateInfoPanel(fk, state.annotations, { onDelete: deleteBox });
+        ui.updateInfoPanel(fk, state.annotations, {onDelete: deleteBox});
         redrawCanvasBoxes();
     } catch (e) {
         console.error(e);
@@ -237,8 +237,8 @@ async function loadMedia(src) {
         dom.slider.value = 0;
         dom.slider.disabled = false;
         ui.renderTimelineTicks(state.frameKeys, state.annotatedKeys, 0);
-        canvas.stage.scale({ x: 1, y: 1 });
-        canvas.stage.position({ x: 0, y: 0 });
+        canvas.stage.scale({x: 1, y: 1});
+        canvas.stage.position({x: 0, y: 0});
         setFetching(false);
         await updateFrame(0, true);
     } catch (e) {
@@ -298,9 +298,9 @@ async function deleteBox(boxId) {
 
     const fk = state.frameKeys[state.currentIndex];
     syncAnnotatedKeyStatus(fk);
-    ui.updateInfoPanel(fk, state.annotations, { onDelete: deleteBox });
+    ui.updateInfoPanel(fk, state.annotations, {onDelete: deleteBox});
     try {
-        await api.postRemoveBox({ source: state.source, frame_key: fk, box_id: boxId });
+        await api.postRemoveBox({source: state.source, frame_key: fk, box_id: boxId});
     } catch (e) {
         console.error(e);
     }
@@ -324,7 +324,7 @@ function updateLocalBoxState(rectNode) {
     state.annotations[id] = state.annotations[id] || {};
     state.annotations[id].xywhn = [ncx, ncy, nw, nh];
     const fk = state.frameKeys[state.currentIndex];
-    ui.updateInfoPanel(fk, state.annotations, { onDelete: deleteBox });
+    ui.updateInfoPanel(fk, state.annotations, {onDelete: deleteBox});
 }
 
 let transformStartSnapshot = null;
@@ -378,7 +378,7 @@ async function applyFrameBoxesState(newBoxes) {
     if (!fk) return;
     state.annotations = cloneBoxes(newBoxes);
     syncAnnotatedKeyStatus(fk);
-    ui.updateInfoPanel(fk, state.annotations, { onDelete: deleteBox });
+    ui.updateInfoPanel(fk, state.annotations, {onDelete: deleteBox});
     redrawCanvasBoxes();
     await api.postSetFrameBoxes({
         source: state.source,
@@ -494,10 +494,11 @@ function openFrameGridModal() {
 function closeFrameGridModal() {
     if (dom.frameGridModal) dom.frameGridModal.style.display = 'none';
 }
+
 window.closeFrameGridModal = closeFrameGridModal;
 
 // ========================================================
-// 4. EXPORT LOGIC
+// 4. EXPORT & AUGMENTATION LOGIC
 // ========================================================
 const btnExportCurrent = document.getElementById('btn-export-current');
 const btnExportAll = document.getElementById('btn-export-all');
@@ -508,11 +509,312 @@ const progressPercent = document.getElementById('export-percent');
 const statusText = document.getElementById('export-status-text');
 const folderNameInput = document.getElementById('outputFolderName');
 
+const btnAugSettings = document.getElementById('btn-aug-settings');
+const augSummaryText = document.getElementById('aug-summary-text');
+const augModal = document.getElementById('aug-modal');
+const augControlsCol = document.getElementById('aug-controls-col');
+
+const inpAugEnabled = document.getElementById('aug-enabled');
+const inpAugOutputs = document.getElementById('aug-outputs');
+const inpAugValidPct = document.getElementById('aug-valid-pct');
+const inpFlipH = document.getElementById('aug-flip-h');
+const inpFlipV = document.getElementById('aug-flip-v');
+const inpRot90CW = document.getElementById('aug-rot90-cw');
+const inpRot90CCW = document.getElementById('aug-rot90-ccw');
+const inpRot90180 = document.getElementById('aug-rot90-180');
+const inpRotationDeg = document.getElementById('aug-rotation-deg');
+const inpShearH = document.getElementById('aug-shear-h');
+const inpShearV = document.getElementById('aug-shear-v');
+const inpSatPct = document.getElementById('aug-saturation-pct');
+const inpExpPct = document.getElementById('aug-exposure-pct');
+const inpBriPct = document.getElementById('aug-brightness-pct');
+const inpBrighten = document.getElementById('aug-brighten');
+const inpDarken = document.getElementById('aug-darken');
+const inpHueDeg = document.getElementById('aug-hue-deg');
+
+const valAugRotation = document.getElementById('val-aug-rotation');
+const valAugShear = document.getElementById('val-aug-shear');
+const valAugSat = document.getElementById('val-aug-saturation');
+const valAugExp = document.getElementById('val-aug-exposure');
+const valAugBri = document.getElementById('val-aug-brightness');
+const valAugHue = document.getElementById('val-aug-hue');
+
+const btnAugPreview = document.getElementById('btn-aug-preview');
+const augPreviewImg = document.getElementById('aug-preview-img');
+const augPreviewEmpty = document.getElementById('aug-preview-empty');
+const augPreviewMeta = document.getElementById('aug-preview-meta');
+const btnAugReset = document.getElementById('btn-aug-reset');
+const btnAugSave = document.getElementById('btn-aug-save');
+
+const AUG_STORAGE_KEY = 'hexss_labeler_export_aug_v1';
+
+function getDefaultExportSettings() {
+    return {
+        validRatio: 0.2,
+        augmentation: {
+            enabled: false,
+            outputs_per_example: 2,
+            flip: {horizontal: false, vertical: false},
+            rotate90: {clockwise: false, counter_clockwise: false, upside_down: false},
+            rotation: {deg: 0},
+            shear: {horizontal: 0, vertical: 0},
+            saturation: {percent: 0},
+            exposure: {percent: 0},
+            brightness: {percent: 0, brighten: true, darken: true},
+            hue: {deg: 0}
+        }
+    };
+}
+
+let exportSettings = loadExportSettingsFromStorage();
+
+function loadExportSettingsFromStorage() {
+    const fallback = getDefaultExportSettings();
+    try {
+        const raw = localStorage.getItem(AUG_STORAGE_KEY);
+        if (!raw) return fallback;
+        const parsed = JSON.parse(raw);
+        return {
+            validRatio: typeof parsed.validRatio === 'number' ? parsed.validRatio : 0.2,
+            augmentation: {
+                ...fallback.augmentation,
+                ...(parsed.augmentation || {}),
+                flip: {...fallback.augmentation.flip, ...(parsed.augmentation?.flip || {})},
+                rotate90: {...fallback.augmentation.rotate90, ...(parsed.augmentation?.rotate90 || {})},
+                rotation: {...fallback.augmentation.rotation, ...(parsed.augmentation?.rotation || {})},
+                shear: {...fallback.augmentation.shear, ...(parsed.augmentation?.shear || {})},
+                saturation: {...fallback.augmentation.saturation, ...(parsed.augmentation?.saturation || {})},
+                exposure: {...fallback.augmentation.exposure, ...(parsed.augmentation?.exposure || {})},
+                brightness: {...fallback.augmentation.brightness, ...(parsed.augmentation?.brightness || {})},
+                hue: {...fallback.augmentation.hue, ...(parsed.augmentation?.hue || {})},
+            }
+        };
+    } catch (_) {
+        return fallback;
+    }
+}
+
+function countActiveAugTransforms(aug) {
+    if (!aug) return 0;
+    let n = 0;
+    if (aug.flip?.horizontal || aug.flip?.vertical) n++;
+    if (aug.rotate90?.clockwise || aug.rotate90?.counter_clockwise || aug.rotate90?.upside_down) n++;
+    if ((aug.rotation?.deg || 0) > 0) n++;
+    if ((aug.shear?.horizontal || 0) > 0 || (aug.shear?.vertical || 0) > 0) n++;
+    if ((aug.saturation?.percent || 0) > 0) n++;
+    if ((aug.exposure?.percent || 0) > 0) n++;
+    if ((aug.brightness?.percent || 0) > 0 && (aug.brightness?.brighten || aug.brightness?.darken)) n++;
+    if ((aug.hue?.deg || 0) > 0) n++;
+    return n;
+}
+
+function updateAugTriggerBadge() {
+    if (!btnAugSettings || !augSummaryText) return;
+    const aug = exportSettings.augmentation;
+    const activeCount = countActiveAugTransforms(aug);
+    if (aug.enabled && activeCount > 0 && aug.outputs_per_example > 0) {
+        btnAugSettings.classList.add('aug-on');
+        augSummaryText.textContent = `Augment: +${aug.outputs_per_example}x (${activeCount} active)`;
+    } else {
+        btnAugSettings.classList.remove('aug-on');
+        augSummaryText.textContent = `Augment: OFF (Val ${Math.round(exportSettings.validRatio * 100)}%)`;
+    }
+}
+
+function readAugFormState() {
+    const validPct = Math.max(0, Math.min(80, parseFloat(inpAugValidPct?.value || '20') || 0));
+    return {
+        validRatio: validPct / 100.0,
+        augmentation: {
+            enabled: Boolean(inpAugEnabled?.checked),
+            outputs_per_example: Math.max(1, Math.min(20, parseInt(inpAugOutputs?.value || '2', 10) || 2)),
+            flip: {
+                horizontal: Boolean(inpFlipH?.checked),
+                vertical: Boolean(inpFlipV?.checked),
+            },
+            rotate90: {
+                clockwise: Boolean(inpRot90CW?.checked),
+                counter_clockwise: Boolean(inpRot90CCW?.checked),
+                upside_down: Boolean(inpRot90180?.checked),
+            },
+            rotation: {
+                deg: parseInt(inpRotationDeg?.value || '0', 10) || 0,
+            },
+            shear: {
+                horizontal: parseInt(inpShearH?.value || '0', 10) || 0,
+                vertical: parseInt(inpShearV?.value || '0', 10) || 0,
+            },
+            saturation: {
+                percent: parseInt(inpSatPct?.value || '0', 10) || 0,
+            },
+            exposure: {
+                percent: parseInt(inpExpPct?.value || '0', 10) || 0,
+            },
+            brightness: {
+                percent: parseInt(inpBriPct?.value || '0', 10) || 0,
+                brighten: Boolean(inpBrighten?.checked),
+                darken: Boolean(inpDarken?.checked),
+            },
+            hue: {
+                deg: parseInt(inpHueDeg?.value || '0', 10) || 0,
+            },
+        }
+    };
+}
+
+function populateAugForm(settingsObj) {
+    const s = settingsObj || exportSettings;
+    const aug = s.augmentation;
+    if (inpAugEnabled) inpAugEnabled.checked = Boolean(aug.enabled);
+    if (inpAugOutputs) inpAugOutputs.value = aug.outputs_per_example ?? 2;
+    if (inpAugValidPct) inpAugValidPct.value = Math.round((s.validRatio ?? 0.2) * 100);
+
+    if (inpFlipH) inpFlipH.checked = Boolean(aug.flip?.horizontal);
+    if (inpFlipV) inpFlipV.checked = Boolean(aug.flip?.vertical);
+    if (inpRot90CW) inpRot90CW.checked = Boolean(aug.rotate90?.clockwise);
+    if (inpRot90CCW) inpRot90CCW.checked = Boolean(aug.rotate90?.counter_clockwise);
+    if (inpRot90180) inpRot90180.checked = Boolean(aug.rotate90?.upside_down);
+
+    if (inpRotationDeg) inpRotationDeg.value = aug.rotation?.deg ?? 0;
+    if (inpShearH) inpShearH.value = aug.shear?.horizontal ?? 0;
+    if (inpShearV) inpShearV.value = aug.shear?.vertical ?? 0;
+    if (inpSatPct) inpSatPct.value = aug.saturation?.percent ?? 0;
+    if (inpExpPct) inpExpPct.value = aug.exposure?.percent ?? 0;
+    if (inpBriPct) inpBriPct.value = aug.brightness?.percent ?? 0;
+    if (inpBrighten) inpBrighten.checked = aug.brightness?.brighten !== false;
+    if (inpDarken) inpDarken.checked = aug.brightness?.darken !== false;
+    if (inpHueDeg) inpHueDeg.value = aug.hue?.deg ?? 0;
+
+    refreshAugFormLabels();
+}
+
+function refreshAugFormLabels() {
+    if (valAugRotation && inpRotationDeg) valAugRotation.textContent = `±${inpRotationDeg.value}°`;
+    if (valAugShear && inpShearH && inpShearV) {
+        valAugShear.textContent = `H: ±${inpShearH.value}° | V: ±${inpShearV.value}°`;
+    }
+    if (valAugSat && inpSatPct) valAugSat.textContent = `±${inpSatPct.value}%`;
+    if (valAugExp && inpExpPct) valAugExp.textContent = `±${inpExpPct.value}%`;
+    if (valAugBri && inpBriPct) {
+        const dirs = [];
+        if (inpBrighten?.checked) dirs.push('+');
+        if (inpDarken?.checked) dirs.push('-');
+        valAugBri.textContent = dirs.length ? `${dirs.join('/')} ${inpBriPct.value}%` : '0% (uncheck)';
+    }
+    if (valAugHue && inpHueDeg) valAugHue.textContent = `±${inpHueDeg.value}°`;
+    if (augControlsCol && inpAugEnabled) {
+        augControlsCol.classList.toggle('disabled-look', !inpAugEnabled.checked);
+    }
+}
+
+[
+    inpAugEnabled, inpRotationDeg, inpShearH, inpShearV,
+    inpSatPct, inpExpPct, inpBriPct, inpBrighten, inpDarken, inpHueDeg
+].forEach(el => {
+    if (el) el.addEventListener('input', refreshAugFormLabels);
+    if (el) el.addEventListener('change', refreshAugFormLabels);
+});
+
+// Auto-enable master toggle if user drags any slider or ticks a transform checkbox
+[
+    inpFlipH, inpFlipV, inpRot90CW, inpRot90CCW, inpRot90180,
+    inpRotationDeg, inpShearH, inpShearV, inpSatPct, inpExpPct, inpBriPct, inpHueDeg
+].forEach(el => {
+    if (!el) return;
+    el.addEventListener('input', () => {
+        if (inpAugEnabled && !inpAugEnabled.checked) {
+            inpAugEnabled.checked = true;
+            refreshAugFormLabels();
+        }
+    });
+});
+
+function openAugModal() {
+    if (!augModal) return;
+    populateAugForm(exportSettings);
+    augModal.style.display = 'flex';
+}
+
+function closeAugModal() {
+    if (augModal) augModal.style.display = 'none';
+}
+
+window.closeAugModal = closeAugModal;
+
+if (btnAugSettings) btnAugSettings.addEventListener('click', openAugModal);
+
+if (btnAugReset) {
+    btnAugReset.addEventListener('click', () => {
+        populateAugForm(getDefaultExportSettings());
+    });
+}
+
+if (btnAugSave) {
+    btnAugSave.addEventListener('click', () => {
+        exportSettings = readAugFormState();
+        try {
+            localStorage.setItem(AUG_STORAGE_KEY, JSON.stringify(exportSettings));
+        } catch (_) {
+        }
+        updateAugTriggerBadge();
+        closeAugModal();
+    });
+}
+
+if (btnAugPreview) {
+    btnAugPreview.addEventListener('click', async () => {
+        if (!state.source || state.frameKeys.length === 0) {
+            alert('Please load a media source first to preview.');
+            return;
+        }
+        const draft = readAugFormState();
+        const fk = state.frameKeys[Math.max(0, state.currentIndex)] || state.frameKeys[0];
+        btnAugPreview.disabled = true;
+        if (augPreviewMeta) augPreviewMeta.textContent = 'Generating sample preview...';
+        try {
+            const res = await api.fetchExportPreview({
+                source: state.source,
+                frame_key: fk,
+                augmentation: {...draft.augmentation, enabled: true},
+            });
+            if (res.status === 'success' && res.image) {
+                if (augPreviewImg) {
+                    augPreviewImg.src = res.image;
+                    augPreviewImg.style.display = 'block';
+                }
+                if (augPreviewEmpty) augPreviewEmpty.style.display = 'none';
+                const sp = res.sampled || {};
+                if (augPreviewMeta) {
+                    augPreviewMeta.textContent =
+                        `Frame: ${res.frame_key} | Boxes: ${res.box_count} | ` +
+                        `Flip(H:${sp.hflip ? 'Y' : 'N'},V:${sp.vflip ? 'Y' : 'N'}) ` +
+                        `Rot90:${sp.rot90_mode} | Rot:${Number(sp.angle_deg || 0).toFixed(1)}° ` +
+                        `Shear(${Number(sp.shear_x_deg || 0).toFixed(1)}°,${Number(sp.shear_y_deg || 0).toFixed(1)}°)`;
+                }
+            } else {
+                alert('Preview error: ' + (res.message || 'Unknown error'));
+            }
+        } catch (e) {
+            console.error(e);
+            if (augPreviewMeta) augPreviewMeta.textContent = 'Preview failed: ' + e.message;
+        } finally {
+            btnAugPreview.disabled = false;
+        }
+    });
+}
+
+updateAugTriggerBadge();
+
 let exportEventSource = null;
 
 async function handleExport(isAll) {
     const label = isAll ? 'ALL media sources' : 'CURRENT media source';
-    if (!confirm(`Start converting ${label} to YOLO dataset?`)) return;
+    const aug = exportSettings.augmentation;
+    const activeCount = countActiveAugTransforms(aug);
+    const augNote = (aug.enabled && activeCount > 0)
+        ? `\nAugmentation: ON (+${aug.outputs_per_example}x per train frame, ${activeCount} transform groups)`
+        : '\nAugmentation: OFF';
+    if (!confirm(`Start converting ${label} to YOLO dataset?${augNote}`)) return;
 
     const folderName = folderNameInput.value.trim() || 'export_result';
 
@@ -523,7 +825,7 @@ async function handleExport(isAll) {
     progressBar.style.backgroundColor = '#3498db';
 
     try {
-        const res = await api.fetchExportStart(isAll, folderName, state.source);
+        const res = await api.fetchExportStart(isAll, folderName, state.source, exportSettings);
         if (res.status === 'success') {
             startExportStream();
         } else {
@@ -591,17 +893,12 @@ async function stopExport() {
 }
 
 function setExportUIState(uiState) {
-    if (uiState === 'running') {
-        btnExportCurrent.disabled = true;
-        btnExportAll.disabled = true;
-        folderNameInput.disabled = true;
-        progressContainer.style.display = 'block';
-    } else {
-        btnExportCurrent.disabled = false;
-        btnExportAll.disabled = false;
-        folderNameInput.disabled = false;
-        progressContainer.style.display = 'none';
-    }
+    const running = uiState === 'running';
+    btnExportCurrent.disabled = running;
+    btnExportAll.disabled = running;
+    folderNameInput.disabled = running;
+    if (btnAugSettings) btnAugSettings.disabled = running;
+    progressContainer.style.display = running ? 'block' : 'none';
 }
 
 if (btnExportCurrent) btnExportCurrent.addEventListener('click', () => handleExport(false));
@@ -631,7 +928,7 @@ const inpImgsz = document.getElementById('cfg-imgsz');
 
 let trainEventSource = null;
 
-window.closeSettingsModal = function() {
+window.closeSettingsModal = function () {
     if (settingsModal) settingsModal.style.display = 'none';
 };
 
@@ -706,8 +1003,12 @@ if (btnTrain) {
     });
 }
 
-if (btnViewLogs) btnViewLogs.addEventListener('click', () => { modalTrain.style.display = 'flex'; });
-window.closeTrainModal = function() { modalTrain.style.display = 'none'; };
+if (btnViewLogs) btnViewLogs.addEventListener('click', () => {
+    modalTrain.style.display = 'flex';
+});
+window.closeTrainModal = function () {
+    modalTrain.style.display = 'none';
+};
 
 function startTrainingStream() {
     if (trainEventSource) trainEventSource.close();
@@ -971,7 +1272,7 @@ async function acceptAllPredictions() {
         const lbl = p.label || getActiveLabel();
         merged[nextBoxId()] = {
             xywhn: p.xywhn,
-            detection: { label: lbl }
+            detection: {label: lbl}
         };
         if (lbl && lbl !== 'New' && !state.labelNames.includes(lbl)) {
             newLabels.add(lbl);
@@ -984,7 +1285,7 @@ async function acceptAllPredictions() {
         }
         pushUndoSnapshot(prevSnapshot);
         await applyFrameBoxesState(merged);
-        await api.fetchPredictDismiss({ source: state.source, frame_key: fk });
+        await api.fetchPredictDismiss({source: state.source, frame_key: fk});
         state.predictions = [];
         redrawCanvasBoxes();
     } catch (e) {
@@ -997,7 +1298,7 @@ async function clearPredictionsHandler(allFrames = false) {
     if (allFrames && !confirm(`Clear cached AI predictions for ALL frames of "${state.source}"?`)) return;
     const fk = allFrames ? null : state.frameKeys[state.currentIndex];
     try {
-        await api.fetchPredictClear({ source: state.source, frame_key: fk });
+        await api.fetchPredictClear({source: state.source, frame_key: fk});
         state.predictions = [];
         redrawCanvasBoxes();
     } catch (e) {
@@ -1016,7 +1317,7 @@ if (btnPredictStop) btnPredictStop.addEventListener('click', () => api.fetchPred
 // ========================================================
 // 6. TOOLS, LABELS & CANVAS INTERACTION
 // ========================================================
-window.setTool = function(t) {
+window.setTool = function (t) {
     state.currentTool = t;
     canvas.tr.nodes([]);
     canvas.layer.batchDraw();
@@ -1039,7 +1340,7 @@ window.setTool = function(t) {
 
 window.deleteBox = deleteBox;
 
-window.saveContextMenu = async function() {
+window.saveContextMenu = async function () {
     const oldId = ui.ctxState.targetBoxId;
     const newId = dom.ctxInputId.value.trim();
     const newLabel = dom.ctxSelectLabel.value;
@@ -1050,7 +1351,7 @@ window.saveContextMenu = async function() {
     try {
         if (newId !== oldId) {
             if (state.annotations[newId]) return alert('ID already exists!');
-            await api.postRenameBox({ source: state.source, frame_key: frameKey, box_id: oldId, new_box_id: newId });
+            await api.postRenameBox({source: state.source, frame_key: frameKey, box_id: oldId, new_box_id: newId});
             state.annotations[newId] = state.annotations[oldId];
             delete state.annotations[oldId];
             const rect = canvas.findBoxRect(oldId);
@@ -1073,7 +1374,7 @@ window.saveContextMenu = async function() {
             });
         }
         pushUndoSnapshot(prevSnapshot);
-        ui.updateInfoPanel(frameKey, state.annotations, { onDelete: deleteBox });
+        ui.updateInfoPanel(frameKey, state.annotations, {onDelete: deleteBox});
         canvas.layer.batchDraw();
         ui.closeContextMenu();
     } catch (e) {
@@ -1082,7 +1383,7 @@ window.saveContextMenu = async function() {
     }
 };
 
-window.deleteFromMenu = function() {
+window.deleteFromMenu = function () {
     if (confirm(`Delete box "${ui.ctxState.targetBoxId}"?`)) {
         deleteBox(ui.ctxState.targetBoxId);
         ui.closeContextMenu();
@@ -1116,7 +1417,7 @@ function selectDetectionLabel(labelName, applyToSelected = false) {
                 });
             });
             pushUndoSnapshot(prevSnapshot);
-            ui.updateInfoPanel(fk, state.annotations, { onDelete: deleteBox });
+            ui.updateInfoPanel(fk, state.annotations, {onDelete: deleteBox});
             canvas.layer.batchDraw();
         }
     }
@@ -1339,7 +1640,7 @@ async function browseWorkspace(path = '') {
     }
 }
 
-window.closeWorkspaceModal = function() {
+window.closeWorkspaceModal = function () {
     if (wsModal) wsModal.style.display = 'none';
 };
 
@@ -1462,7 +1763,7 @@ function setSelectedUploadFiles(fileList) {
     }
 }
 
-window.closeUploadModal = function() {
+window.closeUploadModal = function () {
     if (uploadModal) uploadModal.style.display = 'none';
 };
 
@@ -1575,7 +1876,7 @@ dom.slider.addEventListener('input', (e) => {
     goToFrame(parseInt(e.target.value, 10));
 });
 
-dom.detectLabel.addEventListener('change', async function() {
+dom.detectLabel.addEventListener('change', async function () {
     if (this.value === '__NEW_LABEL__') {
         await promptNewLabel();
     } else {
@@ -1597,16 +1898,37 @@ if (dom.btnCopyPrev) dom.btnCopyPrev.addEventListener('click', copyFromPreviousF
 if (dom.btnUndo) dom.btnUndo.addEventListener('click', undo);
 if (dom.btnRedo) dom.btnRedo.addEventListener('click', redo);
 
-if (dom.btnFirst) dom.btnFirst.addEventListener('click', () => { stopPlayback(); goToFrame(0); });
-if (dom.btnPrev) dom.btnPrev.addEventListener('click', () => { stopPlayback(); goToFrame(state.targetIndex - 1); });
-if (dom.btnNext) dom.btnNext.addEventListener('click', () => { stopPlayback(); goToFrame(state.targetIndex + 1); });
-if (dom.btnLast) dom.btnLast.addEventListener('click', () => { stopPlayback(); goToFrame(state.frameKeys.length - 1); });
+if (dom.btnFirst) dom.btnFirst.addEventListener('click', () => {
+    stopPlayback();
+    goToFrame(0);
+});
+if (dom.btnPrev) dom.btnPrev.addEventListener('click', () => {
+    stopPlayback();
+    goToFrame(state.targetIndex - 1);
+});
+if (dom.btnNext) dom.btnNext.addEventListener('click', () => {
+    stopPlayback();
+    goToFrame(state.targetIndex + 1);
+});
+if (dom.btnLast) dom.btnLast.addEventListener('click', () => {
+    stopPlayback();
+    goToFrame(state.frameKeys.length - 1);
+});
 if (dom.btnPlay) dom.btnPlay.addEventListener('click', togglePlayback);
 if (dom.playSpeed) dom.playSpeed.addEventListener('change', () => {
-    if (state.isPlaying) { stopPlayback(); togglePlayback(); }
+    if (state.isPlaying) {
+        stopPlayback();
+        togglePlayback();
+    }
 });
-if (dom.btnPrevUnlabeled) dom.btnPrevUnlabeled.addEventListener('click', () => { stopPlayback(); jumpToUnlabeled(-1); });
-if (dom.btnNextUnlabeled) dom.btnNextUnlabeled.addEventListener('click', () => { stopPlayback(); jumpToUnlabeled(1); });
+if (dom.btnPrevUnlabeled) dom.btnPrevUnlabeled.addEventListener('click', () => {
+    stopPlayback();
+    jumpToUnlabeled(-1);
+});
+if (dom.btnNextUnlabeled) dom.btnNextUnlabeled.addEventListener('click', () => {
+    stopPlayback();
+    jumpToUnlabeled(1);
+});
 if (dom.btnToggleGrid) dom.btnToggleGrid.addEventListener('click', openFrameGridModal);
 
 canvas.stage.on('click tap', (e) => {
@@ -1652,7 +1974,7 @@ canvas.stage.on('mousedown', (e) => {
         canvas.tr.nodes([]);
         state.isDrawing = true;
         const pos = canvas.clampPointToImage(canvas.getRelativePointerPosition());
-        state.startPos = { x: pos.x, y: pos.y };
+        state.startPos = {x: pos.x, y: pos.y};
         state.newRect = new Konva.Rect({
             x: pos.x, y: pos.y, width: 0, height: 0,
             stroke: CONFIG.newBoxColor,
@@ -1668,7 +1990,7 @@ canvas.stage.on('mousemove', () => {
         const current = canvas.stage.getPointerPosition();
         const dx = current.x - state.lastPointerPosition.x;
         const dy = current.y - state.lastPointerPosition.y;
-        canvas.stage.move({ x: dx, y: dy });
+        canvas.stage.move({x: dx, y: dy});
         state.lastPointerPosition = current;
         return;
     }
@@ -1697,8 +2019,14 @@ function finishDrawing() {
             } else {
                 const prevSnapshot = cloneBoxes(state.annotations);
                 const rect = state.newRect;
-                if (w < 0) { rect.x(rect.x() + w); rect.width(Math.abs(w)); }
-                if (h < 0) { rect.y(rect.y() + h); rect.height(Math.abs(h)); }
+                if (w < 0) {
+                    rect.x(rect.x() + w);
+                    rect.width(Math.abs(w));
+                }
+                if (h < 0) {
+                    rect.y(rect.y() + h);
+                    rect.height(Math.abs(h));
+                }
                 canvas.clampRectToImage(rect);
 
                 const newId = nextBoxId();
@@ -1713,7 +2041,7 @@ function finishDrawing() {
                 const labelNode = canvas.createBoxLabelNode(newId, lbl, color);
                 canvas.boxGroup.add(labelNode);
 
-                state.annotations[newId] = { detection: { label: lbl } };
+                state.annotations[newId] = {detection: {label: lbl}};
                 canvas.updateLabelPosition(rect);
                 attachBoxEvents(rect);
                 updateLocalBoxState(rect);
@@ -1742,7 +2070,7 @@ canvas.stage.on('wheel', (e) => {
         CONFIG.minZoom,
         Math.min(CONFIG.maxZoom, direction > 0 ? oldScale * CONFIG.zoomSpeed : oldScale / CONFIG.zoomSpeed)
     );
-    canvas.stage.scale({ x: newScale, y: newScale });
+    canvas.stage.scale({x: newScale, y: newScale});
     canvas.stage.position({
         x: pointer.x - mousePointTo.x * newScale,
         y: pointer.y - mousePointTo.y * newScale
@@ -1800,6 +2128,7 @@ document.addEventListener('keydown', (e) => {
         closeFrameGridModal();
         window.closeWorkspaceModal();
         window.closeUploadModal();
+        closeAugModal();
         canvas.layer.batchDraw();
     } else if (e.key === 'Delete' || e.key === 'Backspace') {
         const sel = canvas.tr.nodes();

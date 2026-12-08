@@ -80,10 +80,17 @@
 
 <div class="action-panel">
 
-    <div>
+        <div>
         <span class="panel-label">DATASET EXPORT</span>
-        <div class="form-group" style="margin-bottom:8px;">
+        <div class="form-group" style="margin-bottom:6px;">
             <input type="text" id="outputFolderName" placeholder="Folder Name (e.g. export_v1)" value="export_result">
+        </div>
+
+        <div class="btn-row" style="margin-bottom:6px;">
+            <button id="btn-aug-settings" type="button" class="tool-btn aug-trigger-btn" title="Configure Split & Data Augmentation">
+                <i class="fa-solid fa-sliders"></i>
+                <span id="aug-summary-text">Augment: OFF</span>
+            </button>
         </div>
 
         <div class="btn-row">
@@ -108,6 +115,7 @@
             </button>
         </div>
     </div>
+
 
     <div style="margin-top: 12px; border-top: 1px solid #444; padding-top: 12px;">
         <div class="label-row">
@@ -455,6 +463,188 @@
         <div class="modal-footer" style="gap:8px;">
             <button class="cancel-btn" onclick="closeUploadModal()" style="flex:0 0 auto; padding:8px 16px;">Cancel</button>
             <button id="btn-upload-start" class="save-btn" disabled>Start Upload</button>
+        </div>
+    </div>
+</div>
+<div id="aug-modal" class="modal-overlay" style="display: none;">
+    <div class="modal-content aug-modal-content">
+        <div class="modal-header">
+            <span><i class="fa-solid fa-wand-sparkles" style="color:#3498db; margin-right:6px;"></i>Dataset Export & Augmentation</span>
+            <button type="button" onclick="closeAugModal()"
+                    style="background:none; border:none; color:white; cursor:pointer; font-size:1.2rem;">&times;
+            </button>
+        </div>
+
+        <div class="aug-top-bar">
+            <label class="aug-master-toggle">
+                <input type="checkbox" id="aug-enabled">
+                <span>Enable Augmentation (Train Set Only)</span>
+            </label>
+
+            <div class="aug-top-inputs">
+                <div class="aug-inline-field">
+                    <label for="aug-outputs">Outputs / Train Image</label>
+                    <input type="number" id="aug-outputs" min="1" max="20" step="1" value="2" title="Extra augmented variants generated per training frame">
+                </div>
+                <div class="aug-inline-field">
+                    <label for="aug-valid-pct">Valid Split (%)</label>
+                    <input type="number" id="aug-valid-pct" min="0" max="80" step="5" value="20" title="Validation split percentage (unaugmented)">
+                </div>
+            </div>
+        </div>
+
+        <div class="aug-modal-body">
+            <div class="aug-controls-col" id="aug-controls-col">
+
+                <!-- 1. Flip -->
+                <div class="aug-card">
+                    <div class="aug-card-head">
+                        <span class="aug-title">Flip</span>
+                        <span class="aug-badge-exact">100% Exact Box</span>
+                    </div>
+                    <div class="aug-desc">Add horizontal or vertical flips to help your model be insensitive to subject orientation.</div>
+                    <div class="aug-check-row">
+                        <label><input type="checkbox" id="aug-flip-h"> Horizontal</label>
+                        <label><input type="checkbox" id="aug-flip-v"> Vertical</label>
+                    </div>
+                </div>
+
+                <!-- 2. 90° Rotate -->
+                <div class="aug-card">
+                    <div class="aug-card-head">
+                        <span class="aug-title">90° Rotate</span>
+                        <span class="aug-badge-exact">100% Exact Box</span>
+                    </div>
+                    <div class="aug-desc">Add 90-degree rotations to help your model be insensitive to camera orientation.</div>
+                    <div class="aug-check-row">
+                        <label><input type="checkbox" id="aug-rot90-cw"> Clockwise</label>
+                        <label><input type="checkbox" id="aug-rot90-ccw"> Counter-Clockwise</label>
+                        <label><input type="checkbox" id="aug-rot90-180"> Upside Down</label>
+                    </div>
+                </div>
+
+                <!-- 3. Rotation -->
+                <div class="aug-card">
+                    <div class="aug-card-head">
+                        <span class="aug-title">Rotation</span>
+                        <span class="aug-val" id="val-aug-rotation">0°</span>
+                    </div>
+                    <div class="aug-desc">Add variability to rotations to help your model be more resilient to camera roll.</div>
+                    <div class="aug-slider-row">
+                        <span>0°</span>
+                        <input type="range" id="aug-rotation-deg" min="0" max="45" step="1" value="0">
+                        <span>45°</span>
+                    </div>
+                </div>
+
+                <!-- 4. Shear -->
+                <div class="aug-card">
+                    <div class="aug-card-head">
+                        <span class="aug-title">Shear</span>
+                        <span class="aug-val" id="val-aug-shear">H: 0° | V: 0°</span>
+                    </div>
+                    <div class="aug-desc">Add variability to perspective to help your model be more resilient to camera and subject pitch and yaw.</div>
+                    <div class="aug-sub-label">Horizontal (0°–45°)</div>
+                    <div class="aug-slider-row">
+                        <span>0°</span>
+                        <input type="range" id="aug-shear-h" min="0" max="45" step="1" value="0">
+                        <span>45°</span>
+                    </div>
+                    <div class="aug-sub-label" style="margin-top:6px;">Vertical (0°–45°)</div>
+                    <div class="aug-slider-row">
+                        <span>0°</span>
+                        <input type="range" id="aug-shear-v" min="0" max="45" step="1" value="0">
+                        <span>45°</span>
+                    </div>
+                </div>
+
+                <!-- 5. Saturation -->
+                <div class="aug-card">
+                    <div class="aug-card-head">
+                        <span class="aug-title">Saturation</span>
+                        <span class="aug-val" id="val-aug-saturation">0%</span>
+                    </div>
+                    <div class="aug-desc">Randomly adjust the vibrancy of the colors in the images.</div>
+                    <div class="aug-slider-row">
+                        <span>0%</span>
+                        <input type="range" id="aug-saturation-pct" min="0" max="99" step="1" value="0">
+                        <span>99%</span>
+                    </div>
+                </div>
+
+                <!-- 6. Exposure -->
+                <div class="aug-card">
+                    <div class="aug-card-head">
+                        <span class="aug-title">Exposure</span>
+                        <span class="aug-val" id="val-aug-exposure">0%</span>
+                    </div>
+                    <div class="aug-desc">Add variability to image brightness to help your model be more resilient to lighting and camera setting changes.</div>
+                    <div class="aug-slider-row">
+                        <span>0%</span>
+                        <input type="range" id="aug-exposure-pct" min="0" max="99" step="1" value="0">
+                        <span>99%</span>
+                    </div>
+                </div>
+
+                <!-- 7. Brightness -->
+                <div class="aug-card">
+                    <div class="aug-card-head">
+                        <span class="aug-title">Brightness</span>
+                        <span class="aug-val" id="val-aug-brightness">0%</span>
+                    </div>
+                    <div class="aug-desc">Add variability to image brightness to help your model be more resilient to lighting and camera setting changes.</div>
+                    <div class="aug-slider-row" style="margin-bottom:6px;">
+                        <span>0%</span>
+                        <input type="range" id="aug-brightness-pct" min="0" max="99" step="1" value="0">
+                        <span>99%</span>
+                    </div>
+                    <div class="aug-check-row">
+                        <label><input type="checkbox" id="aug-brighten" checked> Brighten</label>
+                        <label><input type="checkbox" id="aug-darken" checked> Darken</label>
+                    </div>
+                </div>
+
+                <!-- 8. Hue -->
+                <div class="aug-card">
+                    <div class="aug-card-head">
+                        <span class="aug-title">Hue</span>
+                        <span class="aug-val" id="val-aug-hue">0°</span>
+                    </div>
+                    <div class="aug-desc">Randomly adjust the colors in the image.</div>
+                    <div class="aug-slider-row">
+                        <span>0°</span>
+                        <input type="range" id="aug-hue-deg" min="0" max="180" step="1" value="0">
+                        <span>180°</span>
+                    </div>
+                </div>
+
+            </div>
+
+            <div class="aug-preview-col">
+                <div class="aug-preview-header">
+                    <span class="panel-label" style="margin:0;">Live Sample Preview</span>
+                    <button type="button" id="btn-aug-preview" class="tl-btn" title="Generate a random sample on current frame">
+                        <i class="fa-solid fa-dice"></i> Sample Preview
+                    </button>
+                </div>
+                <div class="aug-preview-box">
+                    <img id="aug-preview-img" alt="Augmentation Preview" style="display:none;">
+                    <div id="aug-preview-empty" class="waiting-text">
+                        Click "Sample Preview" to test settings and inspect recomputed bounding boxes on the current frame.
+                    </div>
+                </div>
+                <div id="aug-preview-meta" class="aug-preview-meta">-</div>
+            </div>
+        </div>
+
+        <div class="modal-footer" style="justify-content:space-between; gap:8px;">
+            <button type="button" id="btn-aug-reset" class="cancel-btn" style="flex:0 0 auto; padding:8px 14px;">
+                Reset Defaults
+            </button>
+            <div style="display:flex; gap:8px;">
+                <button type="button" class="cancel-btn" onclick="closeAugModal()" style="flex:0 0 auto; padding:8px 16px;">Cancel</button>
+                <button type="button" id="btn-aug-save" class="save-btn">Apply Settings</button>
+            </div>
         </div>
     </div>
 </div>

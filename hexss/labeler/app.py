@@ -3,6 +3,7 @@ import re
 import subprocess
 import threading
 import time
+import base64
 from pathlib import Path
 from pprint import pprint
 from typing import Optional
@@ -37,6 +38,11 @@ from hexss.labeler.media_dataset import (
     dir_has_images,
     get_media_list,
     natural_sort_key,
+)
+from hexss.labeler.augmentation import (
+    apply_sampled_params,
+    sample_random_params,
+    sanitize_aug_config,
 )
 from hexss.json import json_load, json_update
 
@@ -123,6 +129,7 @@ def export_task(data_store: dict) -> None:
             valid_ratio=params.get('valid_ratio', 0.2),
             workers=params.get('workers', 4),
             progress_data=export_data,
+            augmentation=params.get('augmentation'),
         )
 
     except Exception as e:
@@ -584,6 +591,9 @@ def api_detect_export_dataset_start():
     except ValueError as e:
         return jsonify({'status': 'error', 'message': str(e)}), 400
 
+    valid_ratio = max(0.0, min(0.95, float(req.get('valid_ratio', 0.2))))
+    aug_cfg = sanitize_aug_config(req.get('augmentation'))
+
     export_dataset['status'] = 'running'
     export_dataset['result'] = {
         'percent': 0,
@@ -594,13 +604,91 @@ def api_detect_export_dataset_start():
         'output_path': output_path,
         'all': is_all,
         'input_path': source,
-        'valid_ratio': float(req.get('valid_ratio', 0.2)),
-        'workers': int(req.get('workers', 4))
+        'valid_ratio': valid_ratio,
+        'workers': int(req.get('workers', 4)),
+        'augmentation': aug_cfg,
     }
     t = threading.Thread(target=export_task, args=(data_store,), daemon=True)
     export_dataset['threading'] = t
     t.start()
     return jsonify({'status': 'success', 'message': 'Export started'})
+
+
+@app.route('/api/detect/export_dataset/preview', methods=['POST'])
+def api_detect_export_dataset_preview():
+    """Generate a single live preview of augmentation + recomputed boxes on a frame."""
+    data_store = app.config['data']
+    req = request.get_json(silent=True) or {}
+    source = req.get('source')
+    frame_key = req.get('frame_key')
+
+    try:
+        media = _get_dataset(data_store, source)
+    except Exception as e:
+        return jsonify({'status': 'error', 'message': str(e)}), 400
+
+    if media is None:
+        return jsonify({'status': 'error', 'message': 'No media loaded'}), 400
+
+    keys = media.get_frame_keys()
+    if not keys:
+        return jsonify({'status': 'error', 'message': 'No frames available'}), 400
+    if not frame_key or frame_key not in keys:
+        annotated = media.get_annotated_frame_keys()
+        frame_key = annotated[0] if annotated else keys[0]
+
+    frame = media.read_frame(frame_key)
+    if frame is None:
+        return jsonify({'status': 'error', 'message': f'Unable to read frame: {frame_key}'}), 404
+
+    ann = media.get_annotation(frame_key)
+    raw_boxes = ann.get('boxes', {})
+    box_items = []
+    for box_id, info in raw_boxes.items():
+        xywhn = info.get('xywhn')
+        label = info.get('detection', {}).get('label') or str(box_id)
+        if xywhn and len(xywhn) == 4:
+            box_items.append((label, [float(v) for v in xywhn]))
+
+    aug_cfg = sanitize_aug_config(req.get('augmentation'))
+    sampled = sample_random_params(aug_cfg)
+    aug_img, aug_boxes = apply_sampled_params(
+        frame,
+        box_items,
+        sampled,
+        border_value=aug_cfg['border_value'],
+        min_visibility=aug_cfg['min_visibility'],
+        min_box_px=aug_cfg['min_box_px'],
+    )
+
+    # Draw recomputed axis-aligned boxes onto preview image
+    vis = aug_img.copy()
+    h_vis, w_vis = vis.shape[:2]
+    thickness = max(2, int(round(min(h_vis, w_vis) / 220)))
+    for label, (ncx, ncy, nw, nh) in aug_boxes:
+        bw, bh = nw * w_vis, nh * h_vis
+        x1 = int(round(ncx * w_vis - bw / 2.0))
+        y1 = int(round(ncy * h_vis - bh / 2.0))
+        x2 = int(round(x1 + bw))
+        y2 = int(round(y1 + bh))
+        cv2.rectangle(vis, (x1, y1), (x2, y2), (46, 204, 113), thickness)
+        cv2.putText(
+            vis, str(label), (x1, max(16, y1 - 5)),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (46, 204, 113), max(1, thickness - 1), cv2.LINE_AA
+        )
+
+    ok, buf = cv2.imencode('.jpg', vis, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+    if not ok:
+        return jsonify({'status': 'error', 'message': 'Failed to encode preview'}), 500
+
+    b64 = base64.b64encode(buf.tobytes()).decode('ascii')
+    return jsonify({
+        'status': 'success',
+        'frame_key': frame_key,
+        'image': f"data:image/jpeg;base64,{b64}",
+        'box_count': len(aug_boxes),
+        'sampled': sampled,
+    })
 
 
 @app.route('/api/detect/export_dataset/stop', methods=['POST'])
@@ -1007,9 +1095,9 @@ def _can_change_workspace(data_store: dict) -> bool:
 
 def _any_background_job_running(data_store: dict) -> Optional[str]:
     for job_key, label in (
-        ('export_dataset', 'Export'),
-        ('training', 'Training'),
-        ('predict', 'Auto-Predict'),
+            ('export_dataset', 'Export'),
+            ('training', 'Training'),
+            ('predict', 'Auto-Predict'),
     ):
         state = data_store.get(job_key) or {}
         if state.get('status') == 'running':

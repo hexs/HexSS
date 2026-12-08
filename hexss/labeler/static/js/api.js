@@ -78,18 +78,30 @@ export async function postRenameBox(payload) {
     return data;
 }
 
-export async function fetchExportStart(isAll = false, folderName = 'export_result', source = null) {
+export async function fetchExportStart(isAll = false, folderName = 'export_result', source = null, options = {}) {
     const res = await fetch('/api/detect/export_dataset/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
             folder_name: folderName,
             all: isAll,
-            source: source
+            source: source,
+            valid_ratio: options.validRatio ?? 0.2,
+            augmentation: options.augmentation ?? null
         })
     });
     return await res.json();
 }
+
+export async function fetchExportPreview(payload) {
+    const res = await fetch('/api/detect/export_dataset/preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+    });
+    return await res.json();
+}
+
 
 export async function fetchExportStop() {
     const res = await fetch('/api/detect/export_dataset/stop', {

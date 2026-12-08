@@ -1,13 +1,22 @@
 import random
+import shutil
 import threading
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Callable, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 import cv2
+import numpy as np
 
+from hexss.labeler.augmentation import (
+    BoxItem,
+    DEFAULT_AUG_CONFIG,
+    generate_augmented_samples,
+    has_any_active_transform,
+    sanitize_aug_config,
+)
 from hexss.labeler.media_dataset import MediaDataset, get_media_list
 from hexss.json import json_update
 
@@ -27,6 +36,25 @@ def _build_export_stem(prefix: str, frame_key: str, is_dir: bool, duplicate_stem
     return f"{prefix}_{stem}"
 
 
+def _format_yolo_lines(box_items: Sequence[BoxItem]) -> str:
+    """Format [(cls_idx, [cx, cy, w, h]), ...] into YOLO detection label lines."""
+    lines = []
+    for cls_idx, xywhn in box_items:
+        coords_str = ' '.join(f"{float(v):.6f}" for v in xywhn)
+        lines.append(f"{cls_idx} {coords_str}")
+    return '\n'.join(lines)
+
+
+def _write_sample(img_dir: Path, lbl_dir: Path, stem: str, img: np.ndarray, box_items: Sequence[BoxItem]) -> bool:
+    """Encode image to PNG and write paired image + YOLO label files."""
+    ok, buf = cv2.imencode('.png', img)
+    if not ok:
+        return False
+    (img_dir / f"{stem}.png").write_bytes(buf.tobytes())
+    (lbl_dir / f"{stem}.txt").write_text(_format_yolo_lines(box_items), encoding='utf-8')
+    return True
+
+
 def convert_to_detection_datasets(
     input_paths: Sequence[Path | str],
     output_path: Path | str,
@@ -34,13 +62,24 @@ def convert_to_detection_datasets(
     workers: int = 4,
     progress_data: Optional[dict] = None,
     on_progress: Optional[Callable[[int, int], None]] = None,
+    augmentation: Optional[Dict[str, Any]] = None,
+    clean_existing: bool = True,
 ) -> None:
-    """Export one or more MediaDataset sources into a YOLO detection dataset directory."""
+    """
+    Export one or more MediaDataset sources into a YOLO detection dataset directory.
+    - `valid` subset receives ONLY original unaugmented frames (prevents data leakage).
+    - `train` subset receives original frames + optional augmented variants (`_aug1`, `_aug2`, ...).
+    """
     output_path = Path(output_path)
+    valid_ratio = max(0.0, min(0.95, float(valid_ratio)))
+    aug_cfg = sanitize_aug_config(augmentation)
+    do_augment = has_any_active_transform(aug_cfg)
+
     global_names: list[str] = []
     names_lock = threading.Lock()
     cnt_lock = threading.Lock()
-    exported_frames = 0
+    exported_base_frames = 0
+    exported_aug_frames = 0
 
     def update_status(msg=None, percent=None, status=None):
         if progress_data is not None:
@@ -81,11 +120,19 @@ def convert_to_detection_datasets(
             update_status("No frames found", 0, "error")
         return
 
+    datasets_root = output_path / 'datasets'
+    if clean_existing and datasets_root.exists():
+        shutil.rmtree(datasets_root, ignore_errors=True)
+
+    for sub in ('train', 'valid'):
+        (datasets_root / sub / 'images').mkdir(parents=True, exist_ok=True)
+        (datasets_root / sub / 'labels').mkdir(parents=True, exist_ok=True)
+
     update_status(f"Processing {total_frames} frames...", 0)
     processed_count = 0
 
     def process_source(source_info):
-        nonlocal processed_count, exported_frames
+        nonlocal processed_count, exported_base_frames, exported_aug_frames
         src_path, keys, is_dir = source_info
 
         if is_stopped():
@@ -95,6 +142,7 @@ def convert_to_detection_datasets(
         prefix = "_".join(src_path.parts[-2:])
         stem_counts = Counter(Path(k).stem for k in keys) if is_dir else Counter()
         duplicate_stems = {s for s, c in stem_counts.items() if c > 1}
+        local_rng = random.Random()
 
         try:
             for frame_key in keys:
@@ -105,7 +153,7 @@ def convert_to_detection_datasets(
                     frame_data = ds.get_annotation(frame_key)
                     boxes = frame_data.get('boxes', {})
                     if boxes:
-                        valid_entries = []
+                        box_items: List[BoxItem] = []
                         for _, box_info in boxes.items():
                             label = box_info.get('detection', {}).get('label')
                             xywhn = box_info.get('xywhn')
@@ -114,29 +162,36 @@ def convert_to_detection_datasets(
                                     if label not in global_names:
                                         global_names.append(label)
                                     cls_idx = global_names.index(label)
-                                valid_entries.append(f"{cls_idx} {' '.join(map(str, xywhn))}")
+                                box_items.append((cls_idx, [float(v) for v in xywhn]))
 
-                        if valid_entries:
+                        if box_items:
                             img = ds.read_frame(frame_key)
                             if img is not None:
-                                subset = 'valid' if random.random() <= valid_ratio else 'train'
+                                subset = 'valid' if (valid_ratio > 0 and local_rng.random() < valid_ratio) else 'train'
                                 fname = _build_export_stem(prefix, frame_key, is_dir, duplicate_stems)
 
-                                img_dir = output_path / 'datasets' / subset / 'images'
-                                lbl_dir = output_path / 'datasets' / subset / 'labels'
+                                img_dir = datasets_root / subset / 'images'
+                                lbl_dir = datasets_root / subset / 'labels'
 
-                                img_dir.mkdir(parents=True, exist_ok=True)
-                                lbl_dir.mkdir(parents=True, exist_ok=True)
+                                if _write_sample(img_dir, lbl_dir, fname, img, box_items):
+                                    added_aug = 0
+                                    if subset == 'train' and do_augment:
+                                        variants = generate_augmented_samples(
+                                            img,
+                                            box_items,
+                                            aug_cfg,
+                                            rng=local_rng,
+                                        )
+                                        for aug_idx, (aug_img, aug_boxes) in enumerate(variants, start=1):
+                                            if is_stopped():
+                                                break
+                                            aug_stem = f"{fname}_aug{aug_idx}"
+                                            if _write_sample(img_dir, lbl_dir, aug_stem, aug_img, aug_boxes):
+                                                added_aug += 1
 
-                                ok, buf = cv2.imencode('.png', img)
-                                if ok:
-                                    (img_dir / f"{fname}.png").write_bytes(buf.tobytes())
-                                    (lbl_dir / f"{fname}.txt").write_text(
-                                        '\n'.join(valid_entries),
-                                        encoding='utf-8'
-                                    )
                                     with cnt_lock:
-                                        exported_frames += 1
+                                        exported_base_frames += 1
+                                        exported_aug_frames += added_aug
 
                 except Exception as e:
                     print(f"Frame error {frame_key}: {e}")
@@ -165,14 +220,42 @@ def convert_to_detection_datasets(
         update_status("Export Stopped by User", None, "stopped")
         return
 
-    if exported_frames == 0:
+    if exported_base_frames == 0:
         update_status("No annotated boxes found to export.", 0, "error")
         return
 
+    # Guarantee at least 1 unaugmented validation image when valid_ratio > 0
+    val_img_dir = datasets_root / 'valid' / 'images'
+    train_img_dir = datasets_root / 'train' / 'images'
+    if valid_ratio > 0 and not any(val_img_dir.iterdir()):
+        base_candidates = [p for p in sorted(train_img_dir.glob('*.png')) if '_aug' not in p.stem]
+        if base_candidates:
+            pick = base_candidates[0]
+            lbl_src = datasets_root / 'train' / 'labels' / f"{pick.stem}.txt"
+            shutil.copy2(pick, val_img_dir / pick.name)
+            if lbl_src.exists():
+                shutil.copy2(lbl_src, datasets_root / 'valid' / 'labels' / lbl_src.name)
+
     update_status("Saving config...", 99)
     output_path.mkdir(parents=True, exist_ok=True)
-    json_update(output_path / 'config.json', {"names": global_names})
-    update_status(f"Exported {exported_frames} frames ({len(global_names)} classes)", 100, "completed")
+    json_update(output_path / 'config.json', {
+        "names": global_names,
+        "base_frames": exported_base_frames,
+        "augmented_frames": exported_aug_frames,
+        "total_images": exported_base_frames + exported_aug_frames,
+        "valid_ratio": valid_ratio,
+        "augmentation": aug_cfg,
+    })
+
+    total_imgs = exported_base_frames + exported_aug_frames
+    if exported_aug_frames > 0:
+        summary = (
+            f"Exported {total_imgs} images "
+            f"({exported_base_frames} base + {exported_aug_frames} augmented, {len(global_names)} classes)"
+        )
+    else:
+        summary = f"Exported {exported_base_frames} frames ({len(global_names)} classes)"
+    update_status(summary, 100, "completed")
 
 
 def export(data):
@@ -201,6 +284,7 @@ def export(data):
             valid_ratio=params.get('valid_ratio', 0.2),
             workers=params.get('workers', 4),
             progress_data=export_dataset,
+            augmentation=params.get('augmentation'),
         )
     except Exception as e:
         export_dataset['status'] = 'error'
@@ -258,7 +342,8 @@ if __name__ == '__main__':
                 'all': True,
                 'input_path': '',
                 'valid_ratio': 0.2,
-                'workers': 8
+                'workers': 8,
+                'augmentation': dict(DEFAULT_AUG_CONFIG),
             },
             'result': {
                 'percent': 0,

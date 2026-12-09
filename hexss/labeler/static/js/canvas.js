@@ -81,10 +81,17 @@ export function clampRectToImage(rectNode) {
 export function fitImageToStage() {
     if (!imageObj.width || !imageObj.height) return;
 
-    const padLeft = stage.width() > 900 ? 280 : 16;
-    const padRight = stage.width() > 900 ? 265 : 64;
-    const padTop = 16;
-    const padBottom = stage.height() > 500 ? 140 : 90;
+    const leftEl = document.getElementById('left-controls');
+    const topEl = document.getElementById('top-tool-panel');
+    const rightEl = document.getElementById('right-action-panel');
+    const bottomEl = document.getElementById('bottom-timeline-panel');
+
+    const isVisible = (el) => el && !el.classList.contains('collapsed') && el.offsetParent !== null;
+
+    const padLeft = isVisible(leftEl) ? (leftEl.offsetWidth + 24) : 20;
+    const padRight = isVisible(rightEl) ? (rightEl.offsetWidth + 24) : 20;
+    const padTop = isVisible(topEl) ? (topEl.offsetHeight + 24) : 20;
+    const padBottom = isVisible(bottomEl) ? (bottomEl.offsetHeight + 24) : 20;
 
     const availW = Math.max(120, stage.width() - padLeft - padRight);
     const availH = Math.max(120, stage.height() - padTop - padBottom);

@@ -28,6 +28,16 @@ function updateHistoryButtons() {
     if (dom.btnRedo) dom.btnRedo.disabled = state.redoStack.length === 0;
 }
 
+function updateJumpButtonsState() {
+    const hasFrames = state.frameKeys.length > 0;
+    const hasLabeled = hasFrames && state.annotatedKeys.size > 0;
+    const hasUnlabeled = hasFrames && state.annotatedKeys.size < state.frameKeys.length;
+    if (dom.btnPrevLabeled) dom.btnPrevLabeled.disabled = !hasLabeled;
+    if (dom.btnNextLabeled) dom.btnNextLabeled.disabled = !hasLabeled;
+    if (dom.btnPrevUnlabeled) dom.btnPrevUnlabeled.disabled = !hasUnlabeled;
+    if (dom.btnNextUnlabeled) dom.btnNextUnlabeled.disabled = !hasUnlabeled;
+}
+
 function syncAnnotatedKeyStatus(frameKey) {
     if (!frameKey) return;
     if (Object.keys(state.annotations || {}).length > 0) {
@@ -36,6 +46,7 @@ function syncAnnotatedKeyStatus(frameKey) {
         state.annotatedKeys.delete(frameKey);
     }
     ui.renderTimelineTicks(state.frameKeys, state.annotatedKeys, state.currentIndex);
+    updateJumpButtonsState();
 }
 
 function formatFrameStatus(index, frameKey) {
@@ -224,6 +235,7 @@ async function loadMedia(src) {
             dom.slider.disabled = true;
             dom.status.innerText = 'No frames found';
             ui.renderTimelineTicks([], new Set(), 0);
+            updateJumpButtonsState();
             ui.updateInfoPanel('-', {});
             canvas.boxGroup.destroyChildren();
             canvas.predictionGroup.destroyChildren();
@@ -237,6 +249,7 @@ async function loadMedia(src) {
         dom.slider.value = 0;
         dom.slider.disabled = false;
         ui.renderTimelineTicks(state.frameKeys, state.annotatedKeys, 0);
+        updateJumpButtonsState();
         canvas.stage.scale({x: 1, y: 1});
         canvas.stage.position({x: 0, y: 0});
         setFetching(false);
@@ -403,9 +416,11 @@ async function redo() {
     await applyFrameBoxesState(next);
 }
 
-async function copyFromPreviousFrame() {
-    if (state.currentIndex <= 0 || state.frameKeys.length === 0) return;
-    const prevKey = state.frameKeys[state.currentIndex - 1];
+async function copyFromPreviousFrame(useStep = false) {
+    const offset = useStep ? getFrameStep() : 1;
+    const srcIdx = state.currentIndex - offset;
+    if (srcIdx < 0 || state.frameKeys.length === 0) return;
+    const prevKey = state.frameKeys[srcIdx];
     try {
         const res = await api.fetchUpdateFrame(prevKey, state.source);
         const prevBoxes = res?.annotation?.boxes || {};
@@ -427,12 +442,69 @@ async function copyFromPreviousFrame() {
 // ========================================================
 // 3. PLAYBACK, NAVIGATION & FRAME GRID
 // ========================================================
+const STEP_OPTIONS = [1, 2, 3, 5, 10, 20];
+
+function getFrameStep() {
+    const val = parseInt(dom.frameStep?.value || '1', 10);
+    return Number.isFinite(val) && val >= 1 ? val : 1;
+}
+
+function syncFrameStepUI() {
+    if (!dom.frameStep) return;
+    const step = getFrameStep();
+    dom.frameStep.classList.toggle('step-active', step > 1);
+    if (dom.btnPrev) {
+        dom.btnPrev.title = step > 1
+            ? `Previous ${step} Frames (Left / A)`
+            : 'Previous Frame (Left / A)';
+    }
+    if (dom.btnNext) {
+        dom.btnNext.title = step > 1
+            ? `Next ${step} Frames (Right / D)`
+            : 'Next Frame (Right / D)';
+    }
+}
+
+function cycleFrameStep(delta) {
+    if (!dom.frameStep) return;
+    const cur = getFrameStep();
+    let idx = STEP_OPTIONS.indexOf(cur);
+    if (idx < 0) idx = 0;
+    const nextIdx = Math.max(0, Math.min(STEP_OPTIONS.length - 1, idx + delta));
+    dom.frameStep.value = String(STEP_OPTIONS[nextIdx]);
+    syncFrameStepUI();
+    saveLayoutPrefs();
+}
+
 function goToFrame(index) {
     if (state.frameKeys.length === 0) return;
     const clamped = Math.max(0, Math.min(index, state.frameKeys.length - 1));
     state.targetIndex = clamped;
     dom.slider.value = clamped;
     dom.status.innerText = `Seeking... ${clamped + 1} / ${state.frameKeys.length}`;
+}
+
+function jumpToLabeled(direction) {
+    const total = state.frameKeys.length;
+    if (total === 0 || state.annotatedKeys.size === 0) return;
+    const step = direction >= 0 ? 1 : -1;
+    let i = state.targetIndex + step;
+    while (i >= 0 && i < total) {
+        if (state.annotatedKeys.has(state.frameKeys[i])) {
+            goToFrame(i);
+            return;
+        }
+        i += step;
+    }
+    // Wrap around to opposite end if boundary reached
+    i = step > 0 ? 0 : total - 1;
+    while (i !== state.targetIndex && i >= 0 && i < total) {
+        if (state.annotatedKeys.has(state.frameKeys[i])) {
+            goToFrame(i);
+            return;
+        }
+        i += step;
+    }
 }
 
 function jumpToUnlabeled(direction) {
@@ -478,7 +550,7 @@ function togglePlayback() {
             stopPlayback();
             return;
         }
-        goToFrame(state.currentIndex + 1);
+        goToFrame(state.currentIndex + getFrameStep());
     }, Math.max(50, Math.round(1000 / fps)));
 }
 
@@ -839,13 +911,14 @@ async function handleExport(isAll) {
     }
 }
 
-function startExportStream() {
+function startExportStream(isReconnect = false) {
     if (exportEventSource) exportEventSource.close();
-
+    let sawRunning = false;
     exportEventSource = new EventSource(api.getExportStreamURL());
 
     exportEventSource.onmessage = (e) => {
         const data = JSON.parse(e.data);
+        if (data.status === 'running') sawRunning = true;
         const pct = data.progress || 0;
         progressBar.style.width = pct + '%';
         progressPercent.innerText = Math.round(pct) + '%';
@@ -857,13 +930,13 @@ function startExportStream() {
 
             if (data.status === 'completed') {
                 progressBar.style.backgroundColor = '#2ecc71';
-                setTimeout(() => {
-                    alert(data.message || 'Export Completed Successfully!');
-                    setExportUIState('idle');
-                }, 300);
+                if (!isReconnect || sawRunning) {
+                    setTimeout(() => alert(data.message || 'Export Completed Successfully!'), 250);
+                }
+                setTimeout(() => setExportUIState('idle'), 1200);
             } else if (data.status === 'error') {
                 progressBar.style.backgroundColor = '#e74c3c';
-                alert('Export Failed: ' + data.message);
+                if (!isReconnect || sawRunning) alert('Export Failed: ' + data.message);
                 setExportUIState('idle');
             } else {
                 statusText.innerText = 'Stopped by user.';
@@ -921,102 +994,797 @@ const logsArea = document.getElementById('train-logs-area');
 
 const settingsModal = document.getElementById('settings-modal');
 const btnSettings = document.getElementById('btn-train-settings');
+const trainCfgSummary = document.getElementById('train-cfg-summary');
 const btnSaveSettings = document.getElementById('btn-save-settings');
+const btnSaveAndTrain = document.getElementById('btn-save-and-train');
+const btnResetSettings = document.getElementById('btn-reset-settings');
+const btnCfgRefresh = document.getElementById('btn-cfg-refresh');
+
+const cfgHwBadge = document.getElementById('cfg-hw-badge');
+const inpDatasetSelect = document.getElementById('cfg-dataset-select');
+const cfgDatasetCard = document.getElementById('cfg-dataset-card');
 const inpModel = document.getElementById('cfg-model');
 const inpEpochs = document.getElementById('cfg-epochs');
 const inpImgsz = document.getElementById('cfg-imgsz');
+const inpBatch = document.getElementById('cfg-batch');
+const inpPatience = document.getElementById('cfg-patience');
+const inpDevice = document.getElementById('cfg-device');
+const inpWorkers = document.getElementById('cfg-workers');
+const inpRunName = document.getElementById('cfg-run-name');
+const inpExistOk = document.getElementById('cfg-exist-ok');
+const cfgCliPreview = document.getElementById('cfg-cli-preview');
+const cfgOutputHint = document.getElementById('cfg-output-hint');
 
+const STANDARD_MODEL_LABELS = {
+    'yolo11n.pt': 'yolo11n.pt (Nano — Fastest)',
+    'yolo11s.pt': 'yolo11s.pt (Small — Fast)',
+    'yolo11m.pt': 'yolo11m.pt (Medium — Balanced)',
+    'yolo11l.pt': 'yolo11l.pt (Large — Accurate)',
+    'yolo11x.pt': 'yolo11x.pt (XLarge — Max Accuracy)',
+};
+
+let cachedExportDatasets = [];
 let trainEventSource = null;
 
 window.closeSettingsModal = function () {
     if (settingsModal) settingsModal.style.display = 'none';
 };
 
-if (btnSettings) {
-    btnSettings.addEventListener('click', async () => {
-        if (settingsModal) settingsModal.style.display = 'flex';
-        try {
-            const res = await api.fetchGetConfig();
-            if (res.status === 'success' && res.config) {
-                if (res.config.model) inpModel.value = res.config.model.value;
-                if (res.config.epochs) inpEpochs.value = res.config.epochs.value;
-                if (res.config.imgsz) inpImgsz.value = res.config.imgsz.value;
-            }
-        } catch (e) {
-            console.error('Failed to load config', e);
-            alert('Could not load current configuration.');
+function shortModelLabel(modelStr) {
+    if (!modelStr) return 'yolo11m';
+    const parts = String(modelStr).split('/');
+    const fname = parts[parts.length - 1].replace(/\.pt$/i, '');
+    if (parts.length >= 3 && (fname === 'best' || fname === 'last')) {
+        return `${parts[0]}/${fname}`;
+    }
+    return fname;
+}
+
+function updateTrainSummaryBadge(cfgObj = null) {
+    if (!trainCfgSummary) return;
+    const modelVal = cfgObj?.model ?? inpModel?.value ?? 'yolo11m.pt';
+    const epochsVal = cfgObj?.epochs ?? inpEpochs?.value ?? 100;
+    const imgszVal = cfgObj?.imgsz ?? inpImgsz?.value ?? 640;
+    trainCfgSummary.textContent = `${shortModelLabel(modelVal)} · ${epochsVal}ep · ${imgszVal}`;
+}
+
+function renderHardwareBadge(hw) {
+    if (!cfgHwBadge) return;
+    if (hw && hw.cuda && Array.isArray(hw.devices) && hw.devices.length > 0) {
+        const d0 = hw.devices[0];
+        const vram = d0.vram_gb ? ` (${d0.vram_gb} GB)` : '';
+        cfgHwBadge.className = 'hw-badge cuda';
+        cfgHwBadge.textContent = `GPU: ${d0.name}${vram}`;
+    } else {
+        cfgHwBadge.className = 'hw-badge cpu';
+        cfgHwBadge.textContent = 'CPU Mode (CUDA not detected)';
+    }
+
+    if (inpDevice && hw) {
+        const prev = inpDevice.value || 'auto';
+        inpDevice.innerHTML = '';
+        const optAuto = document.createElement('option');
+        optAuto.value = 'auto';
+        optAuto.textContent = hw.cuda ? 'Auto (Use CUDA GPU)' : 'Auto (CPU fallback)';
+        inpDevice.appendChild(optAuto);
+
+        (hw.devices || []).forEach(d => {
+            const opt = document.createElement('option');
+            opt.value = String(d.id);
+            opt.textContent = `CUDA:${d.id} — ${d.name}${d.vram_gb ? ` (${d.vram_gb} GB)` : ''}`;
+            inpDevice.appendChild(opt);
+        });
+
+        const optCpu = document.createElement('option');
+        optCpu.value = 'cpu';
+        optCpu.textContent = 'CPU Only';
+        inpDevice.appendChild(optCpu);
+
+        if (Array.from(inpDevice.options).some(o => o.value === prev)) {
+            inpDevice.value = prev;
         }
+    }
+}
+
+function populateTrainModelOptions(models, selectedModel) {
+    if (!inpModel) return;
+    const list = Array.isArray(models) && models.length > 0
+        ? models
+        : Object.keys(STANDARD_MODEL_LABELS);
+
+    const trained = list.filter(m => !STANDARD_MODEL_LABELS[m]);
+    const standard = list.filter(m => Boolean(STANDARD_MODEL_LABELS[m]));
+
+    inpModel.innerHTML = '';
+    if (trained.length > 0) {
+        const grpTrained = document.createElement('optgroup');
+        grpTrained.label = 'Trained Checkpoints (Fine-Tune)';
+        trained.forEach(m => {
+            const opt = document.createElement('option');
+            opt.value = m;
+            opt.textContent = m;
+            grpTrained.appendChild(opt);
+        });
+        inpModel.appendChild(grpTrained);
+    }
+
+    const grpStd = document.createElement('optgroup');
+    grpStd.label = 'YOLO11 Pretrained Weights';
+    standard.forEach(m => {
+        const opt = document.createElement('option');
+        opt.value = m;
+        opt.textContent = STANDARD_MODEL_LABELS[m] || m;
+        grpStd.appendChild(opt);
+    });
+    inpModel.appendChild(grpStd);
+
+    if (selectedModel && !list.includes(selectedModel)) {
+        const customOpt = document.createElement('option');
+        customOpt.value = selectedModel;
+        customOpt.textContent = selectedModel;
+        inpModel.appendChild(customOpt);
+    }
+    if (selectedModel) inpModel.value = selectedModel;
+}
+
+function populateDatasetSelector(datasets, preferredFolder) {
+    cachedExportDatasets = Array.isArray(datasets) ? datasets : [];
+    if (!inpDatasetSelect) return;
+
+    const currentTyped = (preferredFolder || folderNameInput?.value || 'export_result').trim() || 'export_result';
+    inpDatasetSelect.innerHTML = '';
+
+    const seen = new Set();
+    cachedExportDatasets.forEach(ds => {
+        seen.add(ds.name);
+        const opt = document.createElement('option');
+        opt.value = ds.name;
+        opt.textContent = ds.ready
+            ? `${ds.name} (${ds.total_images} imgs, ${ds.nc} classes)`
+            : `${ds.name} (not exported yet)`;
+        inpDatasetSelect.appendChild(opt);
+    });
+
+    if (!seen.has(currentTyped)) {
+        const opt = document.createElement('option');
+        opt.value = currentTyped;
+        opt.textContent = `${currentTyped} (not exported yet)`;
+        inpDatasetSelect.insertBefore(opt, inpDatasetSelect.firstChild);
+    }
+
+    inpDatasetSelect.value = currentTyped;
+    renderDatasetInspectorCard();
+}
+
+function renderDatasetInspectorCard() {
+    if (!cfgDatasetCard || !inpDatasetSelect) return;
+    const chosen = inpDatasetSelect.value || 'export_result';
+    const found = cachedExportDatasets.find(d => d.name === chosen);
+
+    if (found && found.ready) {
+        cfgDatasetCard.className = 'dataset-inspect-card ready';
+        const clsPreview = found.names.length > 0
+            ? found.names.slice(0, 8).join(', ') + (found.names.length > 8 ? ` (+${found.names.length - 8} more)` : '')
+            : 'None';
+        const augText = found.augmented_frames > 0
+            ? ` (${found.base_frames} base + ${found.augmented_frames} aug)`
+            : '';
+        cfgDatasetCard.innerHTML =
+            `<div><strong style="color:#7ef0c4;">Ready:</strong> <b>${found.total_images}</b> total images${augText} — ` +
+            `Train: <b>${found.train_images}</b> | Valid: <b>${found.valid_images}</b></div>` +
+            `<div style="color:#aaa; margin-top:2px;">Classes (${found.nc}): <span style="color:#fff;">${clsPreview}</span></div>`;
+    } else {
+        cfgDatasetCard.className = 'dataset-inspect-card missing';
+        cfgDatasetCard.innerHTML =
+            `<i class="fa-solid fa-triangle-exclamation"></i> Dataset <b>"${chosen}"</b> has not been exported yet. ` +
+            `Please run <b>Dataset Export</b> before starting training.`;
+    }
+}
+
+function readTrainingFormPayload() {
+    const folder = (inpDatasetSelect?.value || folderNameInput?.value || 'export_result').trim() || 'export_result';
+    const runName = (inpRunName?.value || 'train').trim().replace(/[^A-Za-z0-9_.-]+/g, '_') || 'train';
+    return {
+        folder_name: folder,
+        model: inpModel?.value || 'yolo11m.pt',
+        epochs: Math.max(1, parseInt(inpEpochs?.value || '100', 10) || 100),
+        imgsz: Math.max(32, parseInt(inpImgsz?.value || '640', 10) || 640),
+        batch: parseInt(inpBatch?.value || '16', 10) || 16,
+        patience: Math.max(0, parseInt(inpPatience?.value ?? '50', 10) || 0),
+        device: inpDevice?.value || 'auto',
+        workers: Math.max(0, Math.min(16, parseInt(inpWorkers?.value ?? '2', 10) || 0)),
+        name: runName,
+        exist_ok: Boolean(inpExistOk?.checked),
+    };
+}
+
+function updateCliPreview() {
+    if (!cfgCliPreview) return;
+    const p = readTrainingFormPayload();
+    const parts = [
+        'yolo detect train',
+        `model=${p.model}`,
+        'data=temp_data.yaml',
+        `epochs=${p.epochs}`,
+        `imgsz=${p.imgsz}`,
+        `batch=${p.batch}`,
+        `patience=${p.patience}`,
+        `workers=${p.workers}`,
+        `project=${p.folder_name}/model`,
+        `name=${p.name}`,
+    ];
+    if (p.device && p.device !== 'auto') parts.push(`device=${p.device}`);
+    if (p.exist_ok) parts.push('exist_ok=True');
+    cfgCliPreview.textContent = parts.join(' ');
+    if (cfgOutputHint) {
+        cfgOutputHint.textContent = `weights -> ${p.folder_name}/model/${p.name}/weights/best.pt`;
+    }
+}
+
+async function loadTrainingConfigFromServer(openModal = false) {
+    try {
+        const res = await api.fetchGetConfig();
+        if (res.status !== 'success') return;
+        const cfg = res.config || {};
+
+        renderHardwareBadge(res.hardware || null);
+        const modelVal = cfg.model?.value || 'yolo11m.pt';
+        populateTrainModelOptions(res.models || [], modelVal);
+        populateDatasetSelector(res.datasets || [], folderNameInput?.value);
+
+        if (inpEpochs && cfg.epochs?.value !== undefined) inpEpochs.value = cfg.epochs.value;
+        if (inpImgsz && cfg.imgsz?.value !== undefined) inpImgsz.value = cfg.imgsz.value;
+        if (inpBatch && cfg.batch?.value !== undefined) {
+            const bStr = String(cfg.batch.value);
+            if (!Array.from(inpBatch.options).some(o => o.value === bStr)) {
+                const extra = document.createElement('option');
+                extra.value = bStr;
+                extra.textContent = bStr;
+                inpBatch.appendChild(extra);
+            }
+            inpBatch.value = bStr;
+        }
+        if (inpPatience && cfg.patience?.value !== undefined) inpPatience.value = cfg.patience.value;
+        if (inpDevice && cfg.device?.value !== undefined) {
+            const dStr = String(cfg.device.value);
+            if (Array.from(inpDevice.options).some(o => o.value === dStr)) {
+                inpDevice.value = dStr;
+            }
+        }
+        if (inpWorkers && cfg.workers?.value !== undefined) inpWorkers.value = cfg.workers.value;
+        if (inpRunName && cfg.name?.value !== undefined) inpRunName.value = cfg.name.value;
+        if (inpExistOk && cfg.exist_ok?.value !== undefined) inpExistOk.checked = Boolean(cfg.exist_ok.value);
+
+        updateTrainSummaryBadge({
+            model: modelVal,
+            epochs: cfg.epochs?.value ?? 100,
+            imgsz: cfg.imgsz?.value ?? 640,
+        });
+        updateCliPreview();
+        if (openModal && settingsModal) settingsModal.style.display = 'flex';
+    } catch (e) {
+        console.error('Failed to load training config', e);
+        if (openModal) alert('Could not load current training configuration.');
+    }
+}
+
+async function persistTrainingSettings() {
+    const payload = readTrainingFormPayload();
+    const res = await api.fetchSaveConfig(payload);
+    if (res.status !== 'success') {
+        throw new Error(res.message || 'Failed to save configuration');
+    }
+    if (folderNameInput && payload.folder_name) {
+        folderNameInput.value = payload.folder_name;
+    }
+    updateTrainSummaryBadge(payload);
+    return payload;
+}
+
+async function triggerStartTraining(customPayload = null, skipConfirm = false) {
+    const payload = customPayload || {
+        folder_name: folderNameInput?.value.trim() || 'export_result',
+    };
+    const folderName = payload.folder_name || 'export_result';
+    if (!skipConfirm && !confirm(`Start YOLO Training using dataset "${folderName}"?`)) return;
+
+    setTrainUIState('running');
+    resetTrainMonitorForNewRun('Initializing training sequence...');
+    trainBar.style.width = '0%';
+    trainPercent.innerText = '0%';
+    trainStatusText.innerText = 'Initializing...';
+    trainBar.style.backgroundColor = '#9b59b6';
+
+    try {
+        const res = await api.fetchTrainStart(payload);
+        if (res.status === 'success') {
+            startTrainingStream();
+        } else {
+            alert(`Error: ${res.message}`);
+            ingestTrainLogBatch([`Error: ${res.message}`]);
+            setTrainUIState('idle');
+        }
+    } catch (e) {
+        console.error(e);
+        alert(`Connection Error: ${e.message}`);
+        setTrainUIState('idle');
+    }
+}
+
+if (btnSettings) {
+    btnSettings.addEventListener('click', () => loadTrainingConfigFromServer(true));
+}
+if (btnCfgRefresh) {
+    btnCfgRefresh.addEventListener('click', () => loadTrainingConfigFromServer(false));
+}
+if (inpDatasetSelect) {
+    inpDatasetSelect.addEventListener('change', () => {
+        if (folderNameInput && inpDatasetSelect.value) {
+            folderNameInput.value = inpDatasetSelect.value;
+        }
+        renderDatasetInspectorCard();
+        updateCliPreview();
+    });
+}
+[inpModel, inpEpochs, inpImgsz, inpBatch, inpPatience, inpDevice, inpWorkers, inpRunName, inpExistOk].forEach(el => {
+    if (!el) return;
+    el.addEventListener('input', updateCliPreview);
+    el.addEventListener('change', updateCliPreview);
+});
+
+document.querySelectorAll('.preset-chip[data-imgsz]').forEach(chip => {
+    chip.addEventListener('click', () => {
+        if (inpImgsz) {
+            inpImgsz.value = chip.getAttribute('data-imgsz') || '640';
+            updateCliPreview();
+        }
+    });
+});
+
+if (btnResetSettings) {
+    btnResetSettings.addEventListener('click', () => {
+        if (inpModel) inpModel.value = 'yolo11m.pt';
+        if (inpEpochs) inpEpochs.value = 100;
+        if (inpImgsz) inpImgsz.value = 640;
+        if (inpBatch) inpBatch.value = '16';
+        if (inpPatience) inpPatience.value = 50;
+        if (inpDevice) inpDevice.value = 'auto';
+        if (inpWorkers) inpWorkers.value = 2;
+        if (inpRunName) inpRunName.value = 'train';
+        if (inpExistOk) inpExistOk.checked = false;
+        updateCliPreview();
     });
 }
 
 if (btnSaveSettings) {
     btnSaveSettings.addEventListener('click', async () => {
-        const payload = {
-            model: inpModel.value,
-            epochs: parseInt(inpEpochs.value, 10),
-            imgsz: parseInt(inpImgsz.value, 10)
-        };
-
         try {
-            btnSaveSettings.innerText = 'Saving...';
-            const res = await api.fetchSaveConfig(payload);
-            if (res.status === 'success') {
-                window.closeSettingsModal();
-            } else {
-                alert('Error saving config: ' + (res.message || 'Unknown error'));
-            }
+            btnSaveSettings.disabled = true;
+            await persistTrainingSettings();
+            window.closeSettingsModal();
         } catch (e) {
             console.error(e);
-            alert('Connection error while saving.');
+            alert('Error saving config: ' + e.message);
         } finally {
-            btnSaveSettings.innerText = 'Save Config';
+            btnSaveSettings.disabled = false;
+        }
+    });
+}
+
+if (btnSaveAndTrain) {
+    btnSaveAndTrain.addEventListener('click', async () => {
+        try {
+            btnSaveAndTrain.disabled = true;
+            const savedPayload = await persistTrainingSettings();
+            window.closeSettingsModal();
+            await triggerStartTraining(savedPayload, false);
+        } catch (e) {
+            console.error(e);
+            alert('Error starting training: ' + e.message);
+        } finally {
+            btnSaveAndTrain.disabled = false;
         }
     });
 }
 
 if (btnTrain) {
-    btnTrain.addEventListener('click', async () => {
-        const folderName = folderNameInput.value.trim() || 'export_result';
-        if (!confirm(`Start YOLO Training using dataset "${folderName}"?`)) return;
+    btnTrain.addEventListener('click', () => triggerStartTraining(null, false));
+}
 
-        setTrainUIState('running');
-        logsArea.innerText = 'Initializing training sequence...\n';
-        trainBar.style.width = '0%';
-        trainPercent.innerText = '0%';
-        trainStatusText.innerText = 'Initializing...';
-        trainBar.style.backgroundColor = '#9b59b6';
+const btnOpenLogsAlways = document.getElementById('btn-open-logs-always');
+const trainModalStatusBadge = document.getElementById('train-modal-status-badge');
+const trainModalEta = document.getElementById('train-modal-eta');
+const trainModalBar = document.getElementById('train-modal-bar');
+const tmEpoch = document.getElementById('tm-epoch');
+const tmLosses = document.getElementById('tm-losses');
+const tmPr = document.getElementById('tm-pr');
+const tmMap = document.getElementById('tm-map');
+const tmBestMap = document.getElementById('tm-best-map');
 
-        try {
-            const res = await api.fetchTrainStart(folderName);
-            if (res.status === 'success') {
-                startTrainingStream();
-            } else {
-                alert(`Error: ${res.message}`);
-                logsArea.innerText += `Error: ${res.message}\n`;
-                setTrainUIState('idle');
-            }
-        } catch (e) {
-            console.error(e);
-            alert(`Connection Error: ${e.message}`);
-            setTrainUIState('idle');
+const btnTabConsole = document.getElementById('btn-tab-console');
+const btnTabCharts = document.getElementById('btn-tab-charts');
+const trainLogCountEl = document.getElementById('train-log-count');
+const trainLogFilter = document.getElementById('train-log-filter');
+const trainLogSearch = document.getElementById('train-log-search');
+const btnLogWrap = document.getElementById('btn-log-wrap');
+const btnLogAutoscroll = document.getElementById('btn-log-autoscroll');
+
+const trainChartsArea = document.getElementById('train-charts-area');
+const trainChartSelect = document.getElementById('train-chart-select');
+const btnRefreshCharts = document.getElementById('btn-refresh-charts');
+const trainChartRunLabel = document.getElementById('train-chart-run-label');
+const trainChartImg = document.getElementById('train-chart-img');
+const trainChartEmpty = document.getElementById('train-chart-empty');
+
+const btnCopyLogs = document.getElementById('btn-copy-logs');
+const btnDownloadLogs = document.getElementById('btn-download-logs');
+const btnClearLogs = document.getElementById('btn-clear-logs');
+const btnModalStopTrain = document.getElementById('btn-modal-stop-train');
+
+const ANSI_STRIP_JS = /\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07/g;
+let trainLogLines = [];
+let logAutoScroll = true;
+let logWrapLines = true;
+let activeTrainSaveDir = '';
+let cachedChartsList = [];
+
+function stripAnsiJS(str) {
+    return String(str || '').replace(ANSI_STRIP_JS, '');
+}
+
+function classifyLogLine(rawLine) {
+    const clean = stripAnsiJS(rawLine);
+    let ts = '';
+    let body = clean;
+    const mTs = clean.match(/^\[(\d{2}:\d{2}:\d{2})\]\s*(.*)$/);
+    if (mTs) {
+        ts = mTs[1];
+        body = mTs[2];
+    }
+
+    let kind = 'normal';
+    if (/error|exception|traceback|failed|out of memory/i.test(body)) {
+        kind = 'err';
+    } else if (/warning|warn:|corrupt/i.test(body)) {
+        kind = 'warn';
+    } else if (/^all\s+\d+\s+\d+\s+[0-9.]+|Results saved to|Training completed/i.test(body)) {
+        kind = 'val';
+    } else if (/^\d+\/\d+\s+\S+\s+[0-9.]+|^Epoch\s+GPU_mem|^\s*Class\s+Images\s+Instances/i.test(body)) {
+        kind = 'epoch';
+    } else if (/^Ultralytics|^optimizer:|^Model summary|Initializing training/i.test(body)) {
+        kind = 'info';
+    }
+    return { raw: clean, ts, body, kind };
+}
+
+function matchesLogFilter(entry) {
+    const mode = trainLogFilter?.value || 'all';
+    if (mode === 'summary' && !['epoch', 'val', 'err', 'info'].includes(entry.kind)) {
+        return false;
+    }
+    if (mode === 'warnings' && !['warn', 'err'].includes(entry.kind)) {
+        return false;
+    }
+    const q = (trainLogSearch?.value || '').trim().toLowerCase();
+    if (q && !entry.raw.toLowerCase().includes(q)) {
+        return false;
+    }
+    return true;
+}
+
+function buildLogRowElement(entry) {
+    const row = document.createElement('div');
+    row.className = `log-line log-${entry.kind}`;
+    if (entry.ts) {
+        const tsSpan = document.createElement('span');
+        tsSpan.className = 'log-ts';
+        tsSpan.textContent = `[${entry.ts}]`;
+        row.appendChild(tsSpan);
+    }
+    row.appendChild(document.createTextNode(entry.body));
+    return row;
+}
+
+function renderAllTrainLogs() {
+    if (!logsArea) return;
+    logsArea.innerHTML = '';
+    const filtered = trainLogLines.filter(matchesLogFilter);
+    if (trainLogCountEl) trainLogCountEl.textContent = String(trainLogLines.length);
+
+    if (filtered.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'log-empty';
+        empty.textContent = trainLogLines.length === 0
+            ? 'Waiting for training logs...'
+            : 'No log lines match the current filter.';
+        logsArea.appendChild(empty);
+        return;
+    }
+
+    const frag = document.createDocumentFragment();
+    filtered.forEach(entry => frag.appendChild(buildLogRowElement(entry)));
+    logsArea.appendChild(frag);
+    if (logAutoScroll) {
+        logsArea.scrollTop = logsArea.scrollHeight;
+    }
+}
+
+function ingestTrainLogBatch(newRawLines, { reset = false, replaceLast = false } = {}) {
+    if (reset) {
+        trainLogLines = [];
+    }
+    if (!Array.isArray(newRawLines) || newRawLines.length === 0) {
+        if (reset) renderAllTrainLogs();
+        return;
+    }
+
+    if (replaceLast && trainLogLines.length > 0 && newRawLines.length === 1) {
+        trainLogLines[trainLogLines.length - 1] = classifyLogLine(newRawLines[0]);
+        renderAllTrainLogs();
+        return;
+    }
+
+    const parsed = newRawLines.map(classifyLogLine).filter(e => e.body.length > 0);
+    if (parsed.length === 0) return;
+
+    trainLogLines.push(...parsed);
+    if (trainLogLines.length > 800) {
+        trainLogLines.splice(0, trainLogLines.length - 800);
+        renderAllTrainLogs();
+        return;
+    }
+
+    if (trainLogCountEl) trainLogCountEl.textContent = String(trainLogLines.length);
+
+    const hasEmptyPlaceholder = Boolean(logsArea?.querySelector('.log-empty'));
+    if (hasEmptyPlaceholder) {
+        renderAllTrainLogs();
+        return;
+    }
+
+    const frag = document.createDocumentFragment();
+    parsed.forEach(entry => {
+        if (matchesLogFilter(entry)) {
+            frag.appendChild(buildLogRowElement(entry));
+        }
+    });
+    if (logsArea && frag.childNodes.length > 0) {
+        logsArea.appendChild(frag);
+        if (logAutoScroll) {
+            logsArea.scrollTop = logsArea.scrollHeight;
+        }
+    }
+}
+
+function updateTrainModalMetrics(data) {
+    const st = data?.status || 'idle';
+    if (trainModalStatusBadge) {
+        trainModalStatusBadge.className = `train-state-badge ${st}`;
+        trainModalStatusBadge.textContent = st.toUpperCase();
+    }
+
+    const pct = Math.max(0, Math.min(100, Number(data?.progress || 0)));
+    if (trainModalBar) trainModalBar.style.width = `${pct}%`;
+
+    if (trainModalEta) {
+        if (st === 'running' && data?.total_epochs > 0 && data?.remaining) {
+            const r = data.remaining;
+            trainModalEta.textContent = `ETA ${r.hours || 0}h ${r.minutes || 0}m ${r.seconds || 0}s (${Math.round(pct)}%)`;
+        } else if (st === 'completed') {
+            trainModalEta.textContent = '100% Completed';
+        } else {
+            trainModalEta.textContent = '';
+        }
+    }
+
+    if (tmEpoch) {
+        tmEpoch.textContent = (data?.total_epochs > 0)
+            ? `${data.epoch || 0} / ${data.total_epochs}`
+            : '- / -';
+    }
+
+    const m = data?.metrics || {};
+    if (tmLosses) {
+        tmLosses.textContent = (m.box_loss != null)
+            ? `${Number(m.box_loss).toFixed(3)} / ${Number(m.cls_loss ?? 0).toFixed(3)} / ${Number(m.dfl_loss ?? 0).toFixed(3)}`
+            : '-';
+    }
+    if (tmPr) {
+        tmPr.textContent = (m.precision != null && m.recall != null)
+            ? `${(Number(m.precision) * 100).toFixed(1)}% / ${(Number(m.recall) * 100).toFixed(1)}%`
+            : '-';
+    }
+    if (tmMap) {
+        tmMap.textContent = (m.map50 != null)
+            ? `${(Number(m.map50) * 100).toFixed(1)}% / ${(Number(m.map50_95 ?? 0) * 100).toFixed(1)}%`
+            : '-';
+    }
+    if (tmBestMap) {
+        tmBestMap.textContent = (m.best_map50 != null)
+            ? `${(Number(m.best_map50) * 100).toFixed(1)}%`
+            : '-';
+    }
+    if (data?.save_dir) {
+        activeTrainSaveDir = data.save_dir;
+    }
+}
+
+function resetTrainMonitorForNewRun(initialMsg = 'Initializing training sequence...') {
+    const now = new Date().toTimeString().slice(0, 8);
+    ingestTrainLogBatch([`[${now}] ${initialMsg}`], { reset: true });
+    updateTrainModalMetrics({
+        status: 'running',
+        progress: 0,
+        epoch: 0,
+        total_epochs: 0,
+        metrics: {},
+    });
+    switchTrainModalTab('console');
+}
+
+function setLogAutoScroll(enabled) {
+    logAutoScroll = Boolean(enabled);
+    if (btnLogAutoscroll) btnLogAutoscroll.classList.toggle('active-toggle', logAutoScroll);
+    if (logAutoScroll && logsArea) {
+        logsArea.scrollTop = logsArea.scrollHeight;
+    }
+}
+
+if (logsArea) {
+    logsArea.addEventListener('scroll', () => {
+        const distFromBottom = logsArea.scrollHeight - logsArea.scrollTop - logsArea.clientHeight;
+        if (distFromBottom > 36 && logAutoScroll) {
+            setLogAutoScroll(false);
+        } else if (distFromBottom <= 10 && !logAutoScroll) {
+            setLogAutoScroll(true);
         }
     });
 }
 
-if (btnViewLogs) btnViewLogs.addEventListener('click', () => {
+if (btnLogAutoscroll) {
+    btnLogAutoscroll.addEventListener('click', () => setLogAutoScroll(!logAutoScroll));
+}
+if (btnLogWrap) {
+    btnLogWrap.addEventListener('click', () => {
+        logWrapLines = !logWrapLines;
+        btnLogWrap.classList.toggle('active-toggle', logWrapLines);
+        if (logsArea) logsArea.classList.toggle('wrap-lines', logWrapLines);
+    });
+}
+if (trainLogFilter) trainLogFilter.addEventListener('change', renderAllTrainLogs);
+if (trainLogSearch) trainLogSearch.addEventListener('input', renderAllTrainLogs);
+
+function switchTrainModalTab(tab) {
+    const isCharts = tab === 'charts';
+    if (btnTabConsole) btnTabConsole.classList.toggle('active-tab', !isCharts);
+    if (btnTabCharts) btnTabCharts.classList.toggle('active-tab', isCharts);
+    if (logsArea) logsArea.style.display = isCharts ? 'none' : 'block';
+    if (trainChartsArea) trainChartsArea.style.display = isCharts ? 'flex' : 'none';
+    if (isCharts) {
+        loadTrainingCharts();
+    } else if (logAutoScroll && logsArea) {
+        logsArea.scrollTop = logsArea.scrollHeight;
+    }
+}
+
+async function loadTrainingCharts() {
+    if (!trainChartSelect) return;
+    try {
+        const folder = folderNameInput?.value.trim() || '';
+        const res = await api.fetchTrainArtifacts(folder, activeTrainSaveDir);
+        cachedChartsList = res?.charts || [];
+        if (trainChartRunLabel) {
+            trainChartRunLabel.textContent = res?.run_dir ? `Run: ${res.run_dir}` : '';
+        }
+
+        const prev = trainChartSelect.value;
+        trainChartSelect.innerHTML = '';
+        if (cachedChartsList.length === 0) {
+            const opt = document.createElement('option');
+            opt.value = '';
+            opt.textContent = '(No chart images yet)';
+            trainChartSelect.appendChild(opt);
+            if (trainChartImg) trainChartImg.style.display = 'none';
+            if (trainChartEmpty) trainChartEmpty.style.display = 'block';
+            return;
+        }
+
+        cachedChartsList.forEach(c => {
+            const opt = document.createElement('option');
+            opt.value = c.rel_path;
+            opt.textContent = `${c.title} (${c.name})`;
+            opt.dataset.mtime = String(c.mtime || 0);
+            trainChartSelect.appendChild(opt);
+        });
+        if (prev && cachedChartsList.some(c => c.rel_path === prev)) {
+            trainChartSelect.value = prev;
+        }
+        renderSelectedChartImage();
+    } catch (e) {
+        console.error('Failed to load training charts:', e);
+    }
+}
+
+function renderSelectedChartImage() {
+    if (!trainChartSelect || !trainChartImg) return;
+    const rel = trainChartSelect.value;
+    if (!rel) {
+        trainChartImg.style.display = 'none';
+        if (trainChartEmpty) trainChartEmpty.style.display = 'block';
+        return;
+    }
+    const found = cachedChartsList.find(c => c.rel_path === rel);
+    trainChartImg.src = api.getTrainArtifactImageURL(rel, found?.mtime || Date.now());
+    trainChartImg.style.display = 'block';
+    if (trainChartEmpty) trainChartEmpty.style.display = 'none';
+}
+
+if (btnTabConsole) btnTabConsole.addEventListener('click', () => switchTrainModalTab('console'));
+if (btnTabCharts) btnTabCharts.addEventListener('click', () => switchTrainModalTab('charts'));
+if (trainChartSelect) trainChartSelect.addEventListener('change', renderSelectedChartImage);
+if (btnRefreshCharts) btnRefreshCharts.addEventListener('click', loadTrainingCharts);
+
+function openTrainLogsModal() {
+    if (!modalTrain) return;
     modalTrain.style.display = 'flex';
-});
+    if (logAutoScroll && logsArea) {
+        logsArea.scrollTop = logsArea.scrollHeight;
+    }
+}
+
+if (btnOpenLogsAlways) btnOpenLogsAlways.addEventListener('click', openTrainLogsModal);
+if (btnViewLogs) btnViewLogs.addEventListener('click', openTrainLogsModal);
 window.closeTrainModal = function () {
-    modalTrain.style.display = 'none';
+    if (modalTrain) modalTrain.style.display = 'none';
 };
 
-function startTrainingStream() {
+if (btnCopyLogs) {
+    btnCopyLogs.addEventListener('click', async () => {
+        const text = trainLogLines.filter(matchesLogFilter).map(e => e.raw).join('\n');
+        try {
+            await navigator.clipboard.writeText(text);
+            const orig = btnCopyLogs.innerHTML;
+            btnCopyLogs.innerHTML = '<i class="fa-solid fa-check" style="color:#2ecc71;"></i> Copied';
+            setTimeout(() => { btnCopyLogs.innerHTML = orig; }, 1200);
+        } catch (e) {
+            alert('Failed to copy logs: ' + e.message);
+        }
+    });
+}
+
+if (btnDownloadLogs) {
+    btnDownloadLogs.addEventListener('click', () => {
+        const text = trainLogLines.map(e => e.raw).join('\n') + '\n';
+        const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+        a.href = url;
+        a.download = `yolo_training_${stamp}.log`;
+        a.click();
+        URL.revokeObjectURL(url);
+    });
+}
+
+if (btnClearLogs) {
+    btnClearLogs.addEventListener('click', async () => {
+        trainLogLines = [];
+        renderAllTrainLogs();
+        try {
+            await api.fetchTrainLogsClear();
+        } catch (_) {}
+    });
+}
+
+function startTrainingStream(isReconnect = false) {
     if (trainEventSource) trainEventSource.close();
+    let sawRunning = false;
     trainEventSource = new EventSource(api.getTrainStreamURL());
 
     trainEventSource.onmessage = (e) => {
         const data = JSON.parse(e.data);
         if (data.status === 'idle') return;
+        if (data.status === 'running') sawRunning = true;
 
         const pct = data.progress || data.display_percent || data.percent || 0;
         trainBar.style.width = pct + '%';
@@ -1026,18 +1794,20 @@ function startTrainingStream() {
             const timeRem = `${data.remaining.hours}h ${data.remaining.minutes}m`;
             trainStatusText.innerText = `Ep: ${data.epoch}/${data.total_epochs} | ${timeRem}`;
         } else {
-            trainStatusText.innerText = data.message;
+            trainStatusText.innerText = data.message || data.status;
         }
 
-        if (data.message) {
-            const timeStr = new Date().toLocaleTimeString();
-            const lines = logsArea.innerText.split('\n');
-            const lastLine = lines[lines.length - 2] || '';
-            if (!lastLine.endsWith(data.message)) {
-                logsArea.innerText += `[${timeStr}] ${data.message}\n`;
-                logsArea.scrollTop = logsArea.scrollHeight;
-            }
+        if (Array.isArray(data.new_logs) && (data.new_logs.length > 0 || data.reset_logs)) {
+            ingestTrainLogBatch(data.new_logs, {
+                reset: Boolean(data.reset_logs),
+                replaceLast: Boolean(data.replace_last),
+            });
+        } else if (data.message && !Array.isArray(data.new_logs)) {
+            const timeStr = new Date().toTimeString().slice(0, 8);
+            ingestTrainLogBatch([`[${timeStr}] ${data.message}`]);
         }
+
+        updateTrainModalMetrics(data);
 
         if (['completed', 'error', 'stopped'].includes(data.status)) {
             trainEventSource.close();
@@ -1047,11 +1817,12 @@ function startTrainingStream() {
                 trainBar.style.backgroundColor = '#2ecc71';
                 trainStatusText.innerText = 'Completed!';
                 loadPredictModels();
-                alert('Training Completed Successfully!');
+                loadTrainingCharts();
+                if (!isReconnect || sawRunning) alert('Training Completed Successfully!');
             } else if (data.status === 'error') {
                 trainBar.style.backgroundColor = '#e74c3c';
                 trainStatusText.innerText = 'Error';
-                alert('Training Failed: ' + data.message);
+                if (!isReconnect || sawRunning) alert('Training Failed: ' + data.message);
             } else {
                 trainBar.style.backgroundColor = '#95a5a6';
                 trainStatusText.innerText = 'Stopped';
@@ -1069,31 +1840,28 @@ function startTrainingStream() {
     };
 }
 
-if (btnStopTrain) {
-    btnStopTrain.addEventListener('click', async () => {
-        if (!confirm('Stop current training?')) return;
-        try {
-            trainStatusText.innerText = 'Stopping...';
-            logsArea.innerText += '\n--- Sending stop signal... ---\n';
-            await api.fetchTrainStop();
-        } catch (e) {
-            console.error(e);
-        }
-    });
+async function requestStopTraining() {
+    if (!confirm('Stop current training?')) return;
+    try {
+        trainStatusText.innerText = 'Stopping...';
+        const now = new Date().toTimeString().slice(0, 8);
+        ingestTrainLogBatch([`[${now}] --- Sending stop signal... ---`]);
+        await api.fetchTrainStop();
+    } catch (e) {
+        console.error(e);
+    }
 }
 
+if (btnStopTrain) btnStopTrain.addEventListener('click', requestStopTraining);
+if (btnModalStopTrain) btnModalStopTrain.addEventListener('click', requestStopTraining);
+
 function setTrainUIState(uiState) {
-    if (uiState === 'running') {
-        btnTrain.disabled = true;
-        btnTrain.style.display = 'none';
-        trainContainer.style.display = 'block';
-        if (btnSettings) btnSettings.disabled = true;
-    } else {
-        btnTrain.disabled = false;
-        btnTrain.style.display = 'block';
-        trainContainer.style.display = 'none';
-        if (btnSettings) btnSettings.disabled = false;
-    }
+    const running = uiState === 'running';
+    btnTrain.disabled = running;
+    btnTrain.style.display = running ? 'none' : 'block';
+    trainContainer.style.display = running ? 'block' : 'none';
+    if (btnSettings) btnSettings.disabled = running;
+    if (btnModalStopTrain) btnModalStopTrain.style.display = running ? 'inline-flex' : 'none';
 }
 
 // ========================================================
@@ -1111,6 +1879,9 @@ const predictBar = document.getElementById('predict-bar');
 const predictStatusText = document.getElementById('predict-status-text');
 const predictPercent = document.getElementById('predict-percent');
 const btnPredictStop = document.getElementById('btn-predict-stop');
+const btnQuickPredict = document.getElementById('btn-quick-predict');
+const btnQuickAccept = document.getElementById('btn-quick-accept');
+const quickAcceptCount = document.getElementById('quick-accept-count');
 
 let predictEventSource = null;
 
@@ -1120,6 +1891,8 @@ function updatePredictButtons() {
         btnAcceptAll.disabled = count === 0;
         btnAcceptAll.innerHTML = `<i class="fa-solid fa-check-double"></i> Accept (${count})`;
     }
+    if (btnQuickAccept) btnQuickAccept.disabled = count === 0;
+    if (quickAcceptCount) quickAcceptCount.textContent = String(count);
     if (btnClearPreds) {
         btnClearPreds.disabled = state.frameKeys.length === 0;
     }
@@ -1150,6 +1923,7 @@ async function loadPredictModels() {
 function setPredictUIState(uiState) {
     const running = uiState === 'running';
     if (btnPredictFrame) btnPredictFrame.disabled = running;
+    if (btnQuickPredict) btnQuickPredict.disabled = running;
     if (btnPredictAll) btnPredictAll.disabled = running;
     if (predictModelSelect) predictModelSelect.disabled = running;
     if (predictConfInput) predictConfInput.disabled = running;
@@ -1312,6 +2086,8 @@ if (btnPredictAll) btnPredictAll.addEventListener('click', () => startPredict('a
 if (btnAcceptAll) btnAcceptAll.addEventListener('click', acceptAllPredictions);
 if (btnClearPreds) btnClearPreds.addEventListener('click', (e) => clearPredictionsHandler(e.shiftKey));
 if (btnPredictStop) btnPredictStop.addEventListener('click', () => api.fetchPredictStop());
+if (btnQuickPredict) btnQuickPredict.addEventListener('click', () => startPredict('frame'));
+if (btnQuickAccept) btnQuickAccept.addEventListener('click', acceptAllPredictions);
 
 
 // ========================================================
@@ -1402,23 +2178,25 @@ function selectDetectionLabel(labelName, applyToSelected = false) {
         if (selected.length > 0) {
             const prevSnapshot = cloneBoxes(state.annotations);
             const fk = state.frameKeys[state.currentIndex];
-            selected.forEach(async (rect) => {
+            let changed = false;
+            selected.forEach((rect) => {
                 const boxId = rect.getAttr('boxId');
                 if (!boxId || !state.annotations[boxId]) return;
                 if (!state.annotations[boxId].detection) state.annotations[boxId].detection = {};
                 state.annotations[boxId].detection.label = labelName;
                 canvas.updateBoxVisual(boxId, labelName);
-                await api.postUpdateBox({
+                changed = true;
+            });
+            if (changed && fk) {
+                pushUndoSnapshot(prevSnapshot);
+                ui.updateInfoPanel(fk, state.annotations, {onDelete: deleteBox});
+                canvas.layer.batchDraw();
+                api.postSetFrameBoxes({
                     source: state.source,
                     frame_key: fk,
-                    box_id: boxId,
-                    xywhn: state.annotations[boxId].xywhn,
-                    detection_label: labelName
-                });
-            });
-            pushUndoSnapshot(prevSnapshot);
-            ui.updateInfoPanel(fk, state.annotations, {onDelete: deleteBox});
-            canvas.layer.batchDraw();
+                    boxes: state.annotations
+                }).catch((err) => console.error('Failed to update selected box labels:', err));
+            }
         }
     }
 }
@@ -1502,6 +2280,7 @@ async function refreshMediaSourceList(forceSelect = null) {
             dom.slider.disabled = true;
             dom.status.innerText = 'No media in folder';
             ui.renderTimelineTicks([], new Set(), 0);
+            updateJumpButtonsState();
             ui.updateInfoPanel('-', {});
             canvas.imageObj.src = '';
             canvas.konvaImage.width(0);
@@ -1852,16 +2631,164 @@ if (btnUploadStart) {
     });
 }
 
+// ========================================================
+// 6C. PANEL DOCK / DRAWER LAYOUT & BACKGROUND JOB RECOVERY
+// ========================================================
+const leftControlsEl = document.getElementById('left-controls');
+const btnCollapseLeft = document.getElementById('btn-collapse-left');
+const btnExpandLeft = document.getElementById('btn-expand-left');
+const rightDrawerEl = document.getElementById('right-action-panel');
+const btnToggleDrawer = document.getElementById('btn-toggle-drawer');
+const btnCloseDrawer = document.getElementById('btn-close-drawer');
+const drawerToggleLabel = document.getElementById('drawer-toggle-label');
+const drawerLiveDot = document.getElementById('drawer-live-dot');
+
+const LAYOUT_PREF_KEY = 'hexss_labeler_layout_v1';
+
+function saveLayoutPrefs() {
+    try {
+        localStorage.setItem(LAYOUT_PREF_KEY, JSON.stringify({
+            rightOpen: rightDrawerEl ? !rightDrawerEl.classList.contains('collapsed') : false,
+            leftCollapsed: leftControlsEl ? leftControlsEl.classList.contains('collapsed') : false,
+            frameStep: getFrameStep(),
+            playSpeed: parseInt(dom.playSpeed?.value || '5', 10) || 5,
+        }));
+    } catch (_) {}
+}
+
+function setRightDrawerOpen(open, persist = true) {
+    if (!rightDrawerEl) return;
+    rightDrawerEl.classList.toggle('collapsed', !open);
+    document.body.classList.toggle('right-open', open);
+    if (btnToggleDrawer) btnToggleDrawer.classList.toggle('active', open);
+    if (persist) saveLayoutPrefs();
+    if (state.autoFit) setTimeout(() => canvas.fitImageToStage(), 220);
+}
+
+function toggleRightDrawer() {
+    if (!rightDrawerEl) return;
+    setRightDrawerOpen(rightDrawerEl.classList.contains('collapsed'));
+}
+
+function setLeftPanelCollapsed(collapsed, persist = true) {
+    if (!leftControlsEl) return;
+    leftControlsEl.classList.toggle('collapsed', collapsed);
+    document.body.classList.toggle('left-collapsed', collapsed);
+    if (btnExpandLeft) btnExpandLeft.style.display = collapsed ? 'flex' : 'none';
+    if (persist) saveLayoutPrefs();
+    if (state.autoFit) setTimeout(() => canvas.fitImageToStage(), 220);
+}
+
+if (btnToggleDrawer) btnToggleDrawer.addEventListener('click', toggleRightDrawer);
+if (btnCloseDrawer) btnCloseDrawer.addEventListener('click', () => setRightDrawerOpen(false));
+if (btnCollapseLeft) btnCollapseLeft.addEventListener('click', () => setLeftPanelCollapsed(true));
+if (btnExpandLeft) btnExpandLeft.addEventListener('click', () => setLeftPanelCollapsed(false));
+
+try {
+    const savedLayout = JSON.parse(localStorage.getItem(LAYOUT_PREF_KEY) || '{}');
+    if (typeof savedLayout.rightOpen === 'boolean') setRightDrawerOpen(savedLayout.rightOpen, false);
+    if (typeof savedLayout.leftCollapsed === 'boolean') setLeftPanelCollapsed(savedLayout.leftCollapsed, false);
+    if (dom.frameStep && STEP_OPTIONS.includes(Number(savedLayout.frameStep))) {
+        dom.frameStep.value = String(savedLayout.frameStep);
+    }
+    if (dom.playSpeed && [2, 5, 10, 15].includes(Number(savedLayout.playSpeed))) {
+        dom.playSpeed.value = String(savedLayout.playSpeed);
+    }
+    syncFrameStepUI();
+} catch (_) {}
+
+function refreshDrawerBadgeFromDOM() {
+    if (!drawerToggleLabel || !btnToggleDrawer) return;
+    const expRunning = progressContainer && progressContainer.style.display !== 'none';
+    const trnRunning = trainContainer && trainContainer.style.display !== 'none';
+    const prdRunning = predictProgressContainer && predictProgressContainer.style.display !== 'none';
+
+    if (trnRunning) {
+        btnToggleDrawer.classList.add('job-busy');
+        if (drawerLiveDot) drawerLiveDot.style.display = 'inline-block';
+        drawerToggleLabel.textContent = `Training ${trainPercent?.innerText || ''}`;
+    } else if (expRunning) {
+        btnToggleDrawer.classList.add('job-busy');
+        if (drawerLiveDot) drawerLiveDot.style.display = 'inline-block';
+        drawerToggleLabel.textContent = `Export ${progressPercent?.innerText || ''}`;
+    } else if (prdRunning) {
+        btnToggleDrawer.classList.add('job-busy');
+        if (drawerLiveDot) drawerLiveDot.style.display = 'inline-block';
+        drawerToggleLabel.textContent = `Predict ${predictPercent?.innerText || ''}`;
+    } else {
+        btnToggleDrawer.classList.remove('job-busy');
+        if (drawerLiveDot) drawerLiveDot.style.display = 'none';
+        drawerToggleLabel.textContent = 'Pipeline';
+    }
+}
+setInterval(refreshDrawerBadgeFromDOM, 450);
+
+async function syncBackgroundJobsOnLoad() {
+    try {
+        const snap = await api.fetchJobsStatus();
+        if (!snap || snap.status !== 'success') return;
+
+        let anyRunning = false;
+
+        const exp = snap.export_dataset || {};
+        if (exp.folder_name && folderNameInput) folderNameInput.value = exp.folder_name;
+        if (exp.status === 'running') {
+            anyRunning = true;
+            setExportUIState('running');
+            progressBar.style.width = `${exp.progress || 0}%`;
+            progressPercent.innerText = `${Math.round(exp.progress || 0)}%`;
+            statusText.innerText = exp.message || 'Running...';
+            startExportStream(true);
+        }
+
+        const trn = snap.training || {};
+        if (Array.isArray(trn.logs) && trn.logs.length > 0) {
+            ingestTrainLogBatch(trn.logs, { reset: true });
+        }
+        updateTrainModalMetrics(trn);
+        if (trn.status === 'running') {
+            anyRunning = true;
+            setTrainUIState('running');
+            trainBar.style.width = `${trn.progress || 0}%`;
+            trainPercent.innerText = `${Math.round(trn.progress || 0)}%`;
+            if (trn.total_epochs > 0 && trn.remaining) {
+                trainStatusText.innerText = `Ep: ${trn.epoch}/${trn.total_epochs} | ${trn.remaining.hours || 0}h ${trn.remaining.minutes || 0}m`;
+            } else {
+                trainStatusText.innerText = trn.message || 'Training...';
+            }
+            startTrainingStream(true);
+        }
+
+        const prd = snap.predict || {};
+        if (prd.status === 'running') {
+            anyRunning = true;
+            setPredictUIState('running');
+            if (predictBar) predictBar.style.width = `${prd.progress || 0}%`;
+            if (predictPercent) predictPercent.innerText = `${Math.round(prd.progress || 0)}%`;
+            if (predictStatusText) predictStatusText.innerText = prd.message || 'Predicting...';
+            startPredictStream(prd.mode || 'all');
+        }
+
+        if (anyRunning) setRightDrawerOpen(true, false);
+        refreshDrawerBadgeFromDOM();
+    } catch (e) {
+        console.error('Failed to sync background jobs:', e);
+    }
+}
+
 async function init() {
     if (dom.btnAutoFit) {
         dom.btnAutoFit.classList.toggle('active', state.autoFit);
     }
     updateHistoryButtons();
     updatePredictButtons();
+    updateJumpButtonsState();
     await loadWorkspaceInfo();
     await loadDetectionLabels();
     await loadPredictModels();
+    await loadTrainingConfigFromServer(false);
     await refreshMediaSourceList();
+    await syncBackgroundJobsOnLoad();
 }
 
 // Event Bindings
@@ -1894,7 +2821,7 @@ if (dom.btnAutoFit) {
         if (state.autoFit) canvas.fitImageToStage();
     });
 }
-if (dom.btnCopyPrev) dom.btnCopyPrev.addEventListener('click', copyFromPreviousFrame);
+if (dom.btnCopyPrev) dom.btnCopyPrev.addEventListener('click', (e) => copyFromPreviousFrame(Boolean(e.shiftKey)));
 if (dom.btnUndo) dom.btnUndo.addEventListener('click', undo);
 if (dom.btnRedo) dom.btnRedo.addEventListener('click', redo);
 
@@ -1904,11 +2831,11 @@ if (dom.btnFirst) dom.btnFirst.addEventListener('click', () => {
 });
 if (dom.btnPrev) dom.btnPrev.addEventListener('click', () => {
     stopPlayback();
-    goToFrame(state.targetIndex - 1);
+    goToFrame(state.targetIndex - getFrameStep());
 });
 if (dom.btnNext) dom.btnNext.addEventListener('click', () => {
     stopPlayback();
-    goToFrame(state.targetIndex + 1);
+    goToFrame(state.targetIndex + getFrameStep());
 });
 if (dom.btnLast) dom.btnLast.addEventListener('click', () => {
     stopPlayback();
@@ -1916,10 +2843,25 @@ if (dom.btnLast) dom.btnLast.addEventListener('click', () => {
 });
 if (dom.btnPlay) dom.btnPlay.addEventListener('click', togglePlayback);
 if (dom.playSpeed) dom.playSpeed.addEventListener('change', () => {
+    saveLayoutPrefs();
+    dom.playSpeed.blur();
     if (state.isPlaying) {
         stopPlayback();
         togglePlayback();
     }
+});
+if (dom.frameStep) dom.frameStep.addEventListener('change', () => {
+    syncFrameStepUI();
+    saveLayoutPrefs();
+    dom.frameStep.blur();
+});
+if (dom.btnPrevLabeled) dom.btnPrevLabeled.addEventListener('click', () => {
+    stopPlayback();
+    jumpToLabeled(-1);
+});
+if (dom.btnNextLabeled) dom.btnNextLabeled.addEventListener('click', () => {
+    stopPlayback();
+    jumpToLabeled(1);
 });
 if (dom.btnPrevUnlabeled) dom.btnPrevUnlabeled.addEventListener('click', () => {
     stopPlayback();
@@ -2108,11 +3050,19 @@ document.addEventListener('keydown', (e) => {
         return;
     }
 
+    if (e.key === 'Tab') {
+        e.preventDefault();
+        toggleRightDrawer();
+        return;
+    }
+
     const lower = e.key.toLowerCase();
     if (lower === 'm') window.setTool('move');
     else if (lower === 'r') window.setTool('rect');
     else if (lower === 'f') canvas.fitImageToStage();
-    else if (lower === 'c' && !e.ctrlKey && !e.metaKey) copyFromPreviousFrame();
+    else if (lower === 'c' && !e.ctrlKey && !e.metaKey) copyFromPreviousFrame(Boolean(e.shiftKey));
+    else if (e.key === '[') cycleFrameStep(-1);
+    else if (e.key === ']') cycleFrameStep(1);
     else if (lower === 'p') togglePlayback();
     else if (lower === 'q') startPredict('frame');
     else if (lower === 'g') openFrameGridModal();
@@ -2128,6 +3078,8 @@ document.addEventListener('keydown', (e) => {
         closeFrameGridModal();
         window.closeWorkspaceModal();
         window.closeUploadModal();
+        window.closeSettingsModal();
+        window.closeTrainModal();
         closeAugModal();
         canvas.layer.batchDraw();
     } else if (e.key === 'Delete' || e.key === 'Backspace') {
@@ -2145,13 +3097,15 @@ document.addEventListener('keydown', (e) => {
         if (e.key === 'ArrowRight' || lower === 'd') {
             e.preventDefault();
             stopPlayback();
-            if (e.shiftKey) jumpToUnlabeled(1);
-            else goToFrame(state.targetIndex + 1);
+            if (e.altKey) jumpToLabeled(1);
+            else if (e.shiftKey) jumpToUnlabeled(1);
+            else goToFrame(state.targetIndex + getFrameStep());
         } else if (e.key === 'ArrowLeft' || lower === 'a') {
             e.preventDefault();
             stopPlayback();
-            if (e.shiftKey) jumpToUnlabeled(-1);
-            else goToFrame(state.targetIndex - 1);
+            if (e.altKey) jumpToLabeled(-1);
+            else if (e.shiftKey) jumpToUnlabeled(-1);
+            else goToFrame(state.targetIndex - getFrameStep());
         }
     }
 });

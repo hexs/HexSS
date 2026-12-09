@@ -572,6 +572,23 @@ max_upload_mb = 2048
         self.assertTrue(body['image'].startswith('data:image/jpeg;base64,'))
         self.assertEqual(body['box_count'], 1)
 
+    def test_jobs_status_endpoint_for_reload_sync(self):
+        runtime = build_runtime_data_store(media_dir=self.media_dir, yolo_dir=self.yolo_dir)
+        runtime['training']['status'] = 'completed'
+        runtime['training']['result']['percent'] = 100
+        runtime['training']['logs'] = ['[12:00:00] Epoch 1/10']
+        app.config['data'] = runtime
+        client = app.test_client()
+
+        res = client.get('/api/jobs/status')
+        self.assertEqual(res.status_code, 200)
+        body = res.get_json()
+        self.assertEqual(body['status'], 'success')
+        self.assertEqual(body['training']['status'], 'completed')
+        self.assertEqual(body['training']['logs'], ['[12:00:00] Epoch 1/10'])
+        self.assertIn('export_dataset', body)
+        self.assertIn('predict', body)
+
 
 if __name__ == '__main__':
     unittest.main()

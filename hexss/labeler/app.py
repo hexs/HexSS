@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import subprocess
 import threading
@@ -13,7 +14,7 @@ hexss.check_packages('opencv-python', 'Flask', auto_install=True)
 
 import cv2
 import numpy as np
-from flask import Flask, Response, jsonify, render_template, request
+from flask import Flask, Response, jsonify, render_template, request, send_file
 
 import hexss.path
 from hexss.labeler.config import (
@@ -47,7 +48,15 @@ from hexss.labeler.augmentation import (
 from hexss.json import json_load, json_update
 
 app = Flask(__name__)
+app.config['SEND_FILE_MAX_AGE_DEFAULT'] = 0
 app.config['data'] = default_data_store
+
+
+@app.after_request
+def _disable_static_cache(resp: Response) -> Response:
+    if request.path.startswith('/static/'):
+        resp.headers['Cache-Control'] = 'no-cache'
+    return resp
 
 
 def _get_yolo_dir(data_store: dict) -> Path:
@@ -91,15 +100,94 @@ def _get_dataset(data_store: dict, source: Optional[str] = None) -> Optional[Med
         return ds
 
 
+_TRAIN_CFG_DEFAULTS = {
+    '1': {'value': "detect", 'option': ["detect"]},
+    '2': {'value': "train", 'option': ["train"]},
+    'model': {
+        'value': "yolo11m.pt",
+        'option': ["yolo11n.pt", "yolo11s.pt", "yolo11m.pt", "yolo11l.pt", "yolo11x.pt"],
+    },
+    'epochs': {'value': 100},
+    'imgsz': {'value': 640},
+    'batch': {'value': 16},
+    'patience': {'value': 50},
+    'device': {'value': 'auto'},
+    'workers': {'value': 2},
+    'name': {'value': 'train'},
+    'exist_ok': {'value': False},
+}
+
+
 def _load_training_config(yolo_dir: Path) -> dict:
-    return json_load(yolo_dir / 'config.json', {
-        '1': {'value': "detect", 'option': ["detect"]},
-        '2': {'value': "train", 'option': ["train"]},
-        'model': {'value': "yolo11m.pt",
-                  'option': ["yolo11n.pt", "yolo11m.pt", "yolo11l.pt", "yolo11x.pt"]},
-        'epochs': {'value': 100},
-        'imgsz': {'value': 640}
-    })
+    loaded = json_load(yolo_dir / 'config.json', {})
+    merged = {}
+    for k, default_entry in _TRAIN_CFG_DEFAULTS.items():
+        cur = loaded.get(k)
+        if isinstance(cur, dict) and 'value' in cur:
+            merged[k] = {**default_entry, **cur}
+        elif cur is not None and not isinstance(cur, dict):
+            merged[k] = {**default_entry, 'value': cur}
+        else:
+            merged[k] = dict(default_entry)
+    return merged
+
+
+def _get_hardware_info() -> dict:
+    info = {'cuda': False, 'device_count': 0, 'devices': [], 'recommended': 'cpu'}
+    try:
+        import torch
+        if torch.cuda.is_available():
+            cnt = torch.cuda.device_count()
+            devs = []
+            for idx in range(cnt):
+                name = torch.cuda.get_device_name(idx)
+                vram_gb = None
+                try:
+                    props = torch.cuda.get_device_properties(idx)
+                    vram_gb = round(props.total_memory / (1024 ** 3), 1)
+                except Exception:
+                    pass
+                devs.append({'id': str(idx), 'name': name, 'vram_gb': vram_gb})
+            info = {
+                'cuda': True,
+                'device_count': cnt,
+                'devices': devs,
+                'recommended': '0',
+            }
+    except Exception:
+        pass
+    return info
+
+
+def _list_exported_datasets(yolo_dir: Path) -> list[dict]:
+    items: list[dict] = []
+    if not yolo_dir.exists() or not yolo_dir.is_dir():
+        return items
+    for entry in sorted(yolo_dir.iterdir(), key=lambda p: natural_sort_key(p.name)):
+        if not entry.is_dir() or entry.name.startswith('.'):
+            continue
+        cfg_file = entry.resolve() / 'config.json'
+        ds_dir = entry.resolve() / 'datasets'
+        ready = cfg_file.is_file() and ds_dir.is_dir()
+        meta = json_load(cfg_file, {}) if cfg_file.is_file() else {}
+        if not ready and not (entry / 'model').exists():
+            continue
+        train_cnt = len(list((ds_dir / 'train' / 'images').glob('*'))) if (ds_dir / 'train' / 'images').is_dir() else 0
+        val_cnt = len(list((ds_dir / 'valid' / 'images').glob('*'))) if (ds_dir / 'valid' / 'images').is_dir() else 0
+        names = meta.get('names', []) if isinstance(meta, dict) else []
+        items.append({
+            'name': entry.name,
+            'ready': ready,
+            'names': names if isinstance(names, list) else [],
+            'nc': len(names) if isinstance(names, list) else 0,
+            'base_frames': int(meta.get('base_frames', 0) or 0),
+            'augmented_frames': int(meta.get('augmented_frames', 0) or 0),
+            'total_images': int(meta.get('total_images', 0) or (train_cnt + val_cnt)),
+            'train_images': train_cnt,
+            'valid_images': val_cnt,
+            'valid_ratio': float(meta.get('valid_ratio', 0.2) if isinstance(meta, dict) else 0.2),
+        })
+    return items
 
 
 def export_task(data_store: dict) -> None:
@@ -163,8 +251,100 @@ def _write_yolo_yaml(yaml_path: Path, dataset_dir: Path, names: list[str]) -> No
         yaml_path.write_text('\n'.join(lines) + '\n', encoding='utf-8')
 
 
+_ANSI_ESCAPE_RE = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|[\x00-\x08\x0b\x0c\x0e-\x1f]')
+_EPOCH_PROGRESS_RE = re.compile(
+    r"^\s*(\d+)/(\d+)\s+\S+\s+([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)\s+\d+\s+\d+:\s+(\d+)%"
+)
+_EPOCH_GENERIC_RE = re.compile(r"(\d+)/(\d+)\s+.*?\s+(\d+)%")
+_VAL_ALL_RE = re.compile(
+    r"^\s*all\s+(\d+)\s+(\d+)\s+([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)"
+)
+_TRANSIENT_PROGRESS_RE = re.compile(r"\d+%\s*[─━▏▎▍▌▋▊▉█-]+|\b\d+\.\d+it/s\b|\bScanning\b.*\d+%")
+
+
+def _default_train_metrics() -> dict:
+    return {
+        'box_loss': None,
+        'cls_loss': None,
+        'dfl_loss': None,
+        'precision': None,
+        'recall': None,
+        'map50': None,
+        'map50_95': None,
+        'best_map50': None,
+    }
+
+
+def _clean_yolo_log_line(raw: str, base_dir: Optional[Path] = None) -> str:
+    if not raw:
+        return ''
+    cleaned = _ANSI_ESCAPE_RE.sub('', raw).strip()
+    if not cleaned:
+        return ''
+    if base_dir is not None:
+        bslash = str(base_dir)
+        fslash = base_dir.as_posix()
+        cleaned = cleaned.replace(bslash + '\\', '').replace(bslash + '/', '')
+        cleaned = cleaned.replace(fslash + '/', '')
+    return cleaned
+
+
+def _is_transient_progress_line(msg: str) -> bool:
+    return bool(_TRANSIENT_PROGRESS_RE.search(msg))
+
+
+def _append_train_log(
+    training: dict,
+    msg: str,
+    *,
+    is_cr: bool = False,
+    base_dir: Optional[Path] = None,
+) -> str:
+    cleaned = _clean_yolo_log_line(msg, base_dir=base_dir)
+    if not cleaned:
+        return ''
+    logs = training.setdefault('logs', [])
+    stamp = time.strftime('%H:%M:%S')
+    formatted = f"[{stamp}] {cleaned}"
+
+    transient = is_cr or _is_transient_progress_line(cleaned)
+    if logs and training.get('_last_transient', False) and transient:
+        logs[-1] = formatted
+    else:
+        logs.append(formatted)
+    training['_last_transient'] = bool(transient and is_cr)
+
+    if len(logs) > 800:
+        del logs[:-800]
+    return cleaned
+
+
+def _iter_process_chunks(stream):
+    buf = []
+    while True:
+        ch = stream.read(1)
+        if not ch:
+            if buf:
+                yield ''.join(buf), False
+            break
+        if ch == '\r':
+            yield ''.join(buf), True
+            buf.clear()
+        elif ch == '\n':
+            if buf:
+                yield ''.join(buf), False
+                buf.clear()
+            else:
+                yield '', False
+        else:
+            buf.append(ch)
+
+
 def train_task(data_store: dict) -> None:
     training = data_store['training']
+    training.setdefault('logs', [])
+    training['_last_transient'] = False
+    training['metrics'] = _default_train_metrics()
     parameters = training['parameters']
     training['result'] = {
         'current_epoch': 0,
@@ -198,19 +378,40 @@ def train_task(data_store: dict) -> None:
         print('parameters')
         pprint(parameters)
 
-        model = parameters.get('model', 'yolo11m.pt')
-        epochs = int(parameters.get('epochs', 100))
-        imgsz = int(parameters.get('imgsz', 640))
+        raw_model = str(parameters.get('model') or 'yolo11m.pt').strip()
+        resolved_model = resolve_model_path(raw_model, base_dir)
+        model_arg = Path(resolved_model).as_posix() if Path(resolved_model).is_absolute() else resolved_model
+
+        epochs = max(1, int(parameters.get('epochs', 100)))
+        imgsz = max(32, int(parameters.get('imgsz', 640)))
+        batch = int(parameters.get('batch', 16))
+        patience = max(0, int(parameters.get('patience', 50)))
+        workers = max(0, min(16, int(parameters.get('workers', 2))))
+        device_raw = str(parameters.get('device') or 'auto').strip()
+        run_name = re.sub(r'[^A-Za-z0-9_.-]+', '_', str(parameters.get('name') or 'train').strip()).strip('._') or 'train'
+        exist_ok = bool(parameters.get('exist_ok', False))
         project = parameters.get('project', 'runs')
 
         cmd = [
             'yolo', 'detect', 'train',
-            f'model={model}',
+            f'model={model_arg}',
             f'data={yaml_path.name}',
             f'epochs={epochs}',
             f'imgsz={imgsz}',
+            f'batch={batch}',
+            f'patience={patience}',
+            f'workers={workers}',
             f'project={(base_dir / project).as_posix()}',
+            f'name={run_name}',
         ]
+        if device_raw and device_raw.lower() != 'auto':
+            cmd.append(f'device={device_raw}')
+        if exist_ok:
+            cmd.append('exist_ok=True')
+
+        env = os.environ.copy()
+        env['NO_COLOR'] = '1'
+        env['TERM'] = 'dumb'
 
         process = subprocess.Popen(
             cmd,
@@ -220,31 +421,45 @@ def train_task(data_store: dict) -> None:
             bufsize=1,
             encoding='utf-8',
             errors='replace',
-            cwd=str(base_dir)
+            cwd=str(base_dir),
+            env=env,
         )
         training['process'] = process
         training['status'] = 'running'
         training['result']['message'] = 'Training started...'
+        sub_run = str(parameters.get('name') or 'train').strip() or 'train'
+        training['save_dir'] = f"{project}/{sub_run}"
 
-        progress_pattern = re.compile(r"(\d+)/(\d+)\s+.*?\s+(\d+)%")
         start_time = time.time()
+        metrics = training.setdefault('metrics', _default_train_metrics())
 
         if process.stdout is not None:
-            for line in iter(process.stdout.readline, ''):
-                if not line:
-                    break
-                stripped = line.strip()
-                print(stripped)
+            for raw_chunk, is_cr in _iter_process_chunks(process.stdout):
                 if training['status'] == 'stopped':
                     break
+                if not raw_chunk and not is_cr:
+                    training['_last_transient'] = False
+                    continue
 
-                training['result']['message'] = stripped
+                cleaned = _append_train_log(training, raw_chunk, is_cr=is_cr, base_dir=base_dir)
+                if not cleaned:
+                    continue
+                if not is_cr:
+                    print(cleaned)
 
-                match = progress_pattern.search(line)
-                if match:
-                    current_epoch = int(match.group(1))
-                    total_epochs = max(1, int(match.group(2)))
-                    epoch_percent = int(match.group(3))
+                training['result']['message'] = cleaned
+
+                ep_match = _EPOCH_PROGRESS_RE.match(cleaned)
+                gen_match = ep_match or _EPOCH_GENERIC_RE.search(cleaned)
+                if ep_match:
+                    metrics['box_loss'] = round(float(ep_match.group(3)), 4)
+                    metrics['cls_loss'] = round(float(ep_match.group(4)), 4)
+                    metrics['dfl_loss'] = round(float(ep_match.group(5)), 4)
+
+                if gen_match:
+                    current_epoch = int(gen_match.group(1))
+                    total_epochs = max(1, int(gen_match.group(2)))
+                    epoch_percent = int(gen_match.group(6) if ep_match else gen_match.group(3))
 
                     total_progress_ratio = (current_epoch - 1 + (epoch_percent / 100.0)) / total_epochs
                     elapsed_time = time.time() - start_time
@@ -260,8 +475,25 @@ def train_task(data_store: dict) -> None:
                     training['result']['epoch_percent'] = epoch_percent
                     training['result']['remaining'] = {'hours': int(h), 'minutes': int(m), 'seconds': int(s)}
                     training['result']['percent'] = min(100, int(total_progress_ratio * 100))
-                elif 'Results saved to ' in line:
+                    continue
+
+                val_match = _VAL_ALL_RE.match(cleaned)
+                if val_match:
+                    metrics['precision'] = round(float(val_match.group(3)), 4)
+                    metrics['recall'] = round(float(val_match.group(4)), 4)
+                    map50 = round(float(val_match.group(5)), 4)
+                    map95 = round(float(val_match.group(6)), 4)
+                    metrics['map50'] = map50
+                    metrics['map50_95'] = map95
+                    prev_best = metrics.get('best_map50')
+                    if prev_best is None or map50 > prev_best:
+                        metrics['best_map50'] = map50
+                elif 'Results saved to ' in cleaned:
                     training['result']['percent'] = 100
+                    saved_part = cleaned.split('Results saved to ', 1)[1].strip().strip("'\"")
+                    cand = (base_dir / saved_part).resolve()
+                    if cand.is_dir() and cand.is_relative_to(base_dir):
+                        training['save_dir'] = cand.relative_to(base_dir).as_posix()
 
         return_code = process.wait()
         if training['status'] == 'stopped':
@@ -280,6 +512,7 @@ def train_task(data_store: dict) -> None:
         print(f"Training Error: {e}")
         training['status'] = 'error'
         training['result']['message'] = str(e)
+        _append_train_log(training, f"Error: {e}")
     finally:
         training['process'] = None
         training['threading'] = None
@@ -569,6 +802,67 @@ def api_load_detection_label():
     })
 
 
+def _normalize_job_status(job_dict: dict) -> str:
+    """Reconcile stale 'running' status if worker thread is no longer alive."""
+    status = job_dict.get('status', 'idle')
+    if status == 'running':
+        t = job_dict.get('threading')
+        if t is not None and not t.is_alive():
+            status = 'idle'
+            job_dict['status'] = 'idle'
+    return status
+
+
+@app.route('/api/jobs/status')
+def api_jobs_status():
+    """Return live snapshot of export, training, and predict background jobs for page reload sync."""
+    data_store = app.config['data']
+
+    exp = data_store.get('export_dataset') or {}
+    exp_params = exp.get('parameters') or {}
+    exp_res = exp.get('result') or {}
+
+    trn = data_store.get('training') or {}
+    trn_params = trn.get('parameters') or {}
+    trn_res = trn.get('result') or {}
+
+    prd = _ensure_predict_state(data_store)
+    prd_params = prd.get('parameters') or {}
+    prd_res = prd.get('result') or {}
+
+    return jsonify({
+        'status': 'success',
+        'export_dataset': {
+            'status': _normalize_job_status(exp),
+            'folder_name': exp_params.get('folder_name', 'export_result'),
+            'progress': exp_res.get('percent', 0),
+            'message': exp_res.get('message', ''),
+        },
+        'training': {
+            'status': _normalize_job_status(trn),
+            'folder_name': trn_params.get('folder_name', 'export_result'),
+            'model': trn_params.get('model', 'yolo11m.pt'),
+            'progress': trn_res.get('percent', 0),
+            'epoch': trn_res.get('current_epoch', 0),
+            'total_epochs': trn_res.get('total_epochs', 0),
+            'remaining': trn_res.get('remaining', {}),
+            'message': trn_res.get('message', ''),
+            'logs': list(trn.get('logs') or []),
+            'metrics': dict(trn.get('metrics') or {}),
+            'save_dir': trn.get('save_dir', ''),
+        },
+        'predict': {
+            'status': _normalize_job_status(prd),
+            'source': prd_params.get('source', ''),
+            'mode': prd_params.get('mode', 'frame'),
+            'progress': prd_res.get('percent', 0),
+            'processed': prd_res.get('processed', 0),
+            'total': prd_res.get('total', 0),
+            'message': prd_res.get('message', ''),
+        },
+    })
+
+
 ##################### export_dataset ############################
 @app.route('/api/detect/export_dataset/start', methods=['POST'])
 def api_detect_export_dataset_start():
@@ -755,16 +1049,51 @@ def api_detect_training_start():
         return jsonify({'status': 'error', 'message': str(e)}), 400
 
     cfg = _load_training_config(yolo_dir)
+    chosen_model = (req.get('model') or cfg.get('model', {}).get('value', 'yolo11m.pt')).strip()
+    try:
+        resolve_model_path(chosen_model, yolo_dir)
+    except (ValueError, FileNotFoundError) as e:
+        return jsonify({'status': 'error', 'message': str(e)}), 400
+
+    def _pick_int(key: str, default_val: int) -> int:
+        v = req.get(key)
+        if v is None or v == '':
+            v = cfg.get(key, {}).get('value', default_val)
+        return int(v)
+
+    raw_dev = req.get('device')
+    if raw_dev is None or raw_dev == '':
+        raw_dev = cfg.get('device', {}).get('value', 'auto')
+
+    raw_name = req.get('name')
+    if raw_name is None or str(raw_name).strip() == '':
+        raw_name = cfg.get('name', {}).get('value', 'train')
+    clean_run_name = re.sub(r'[^A-Za-z0-9_.-]+', '_', str(raw_name).strip()).strip('._') or 'train'
+
+    raw_exist_ok = req.get('exist_ok')
+    if raw_exist_ok is None:
+        raw_exist_ok = cfg.get('exist_ok', {}).get('value', False)
+
     training['parameters'] = {
         'folder_name': folder_name,
-        'model': req.get('model') or cfg.get('model', {}).get('value', 'yolo11m.pt'),
-        'epochs': int(req.get('epochs') or cfg.get('epochs', {}).get('value', 100)),
-        'imgsz': int(req.get('imgsz') or cfg.get('imgsz', {}).get('value', 640)),
+        'model': chosen_model,
+        'epochs': max(1, _pick_int('epochs', 100)),
+        'imgsz': max(32, _pick_int('imgsz', 640)),
+        'batch': _pick_int('batch', 16),
+        'patience': max(0, _pick_int('patience', 50)),
+        'workers': max(0, min(16, _pick_int('workers', 2))),
+        'device': str(raw_dev).strip() or 'auto',
+        'name': clean_run_name,
+        'exist_ok': bool(raw_exist_ok),
         'project': req.get('project') or f"{folder_name}/model",
     }
 
     training['status'] = 'running'
     training['process'] = None
+    training['_last_transient'] = False
+    training['save_dir'] = f"{folder_name}/model/{training['parameters'].get('name', 'train')}"
+    training['metrics'] = _default_train_metrics()
+    training['logs'] = [f"[{time.strftime('%H:%M:%S')}] Initializing training sequence..."]
     training['result'] = {
         'current_epoch': 0,
         'total_epochs': 0,
@@ -796,7 +1125,15 @@ def api_detect_training_stop():
         proc = training.get('process')
         if proc and proc.poll() is None:
             try:
-                proc.terminate()
+                if os.name == 'nt':
+                    subprocess.run(
+                        ['taskkill', '/F', '/T', '/PID', str(proc.pid)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                    )
+                else:
+                    proc.terminate()
             except Exception as e:
                 print(f"Error terminating process: {e}")
 
@@ -812,33 +1149,156 @@ def api_detect_training_stream():
     training = data_store['training']
 
     def generate():
-        last_dump = None
+        last_sig = None
+        sent_count = 0
+        last_tail = ''
         while True:
             current_status = training.get('status', 'idle')
             current_result = training.get('result', {})
+            logs_snapshot = list(training.get('logs') or [])
+            total_logs = len(logs_snapshot)
+
+            reset_logs = False
+            if total_logs < sent_count:
+                sent_count = 0
+                reset_logs = True
+
+            new_lines = logs_snapshot[sent_count:]
+            replace_last = False
+            if not new_lines and total_logs > 0 and logs_snapshot[-1] != last_tail:
+                replace_last = True
+                new_lines = [logs_snapshot[-1]]
+
+            sent_count = total_logs
+            last_tail = logs_snapshot[-1] if total_logs > 0 else ''
 
             payload = {
                 'status': current_status,
                 'progress': current_result.get('percent', 0),
                 'epoch': current_result.get('current_epoch', 0),
                 'total_epochs': current_result.get('total_epochs', 0),
+                'epoch_percent': current_result.get('epoch_percent', 0),
                 'remaining': current_result.get('remaining', {}),
-                'message': current_result.get('message', '')
+                'message': current_result.get('message', ''),
+                'metrics': dict(training.get('metrics') or {}),
+                'save_dir': training.get('save_dir', ''),
+                'reset_logs': reset_logs,
+                'replace_last': replace_last,
+                'new_logs': new_lines,
             }
 
-            current_dump = json.dumps(payload)
+            sig = (
+                current_status,
+                payload['progress'],
+                payload['epoch'],
+                payload['epoch_percent'],
+                payload['message'],
+                total_logs,
+                last_tail,
+            )
 
-            if current_dump != last_dump:
-                yield f"data: {current_dump}\n\n"
-                last_dump = current_dump
+            if sig != last_sig or new_lines:
+                yield f"data: {json.dumps(payload)}\n\n"
+                last_sig = sig
 
             if current_status in ['completed', 'error', 'stopped']:
-                yield f"data: {current_dump}\n\n"
                 break
 
-            time.sleep(0.5)
+            time.sleep(0.35)
 
     return Response(generate(), mimetype='text/event-stream')
+
+
+@app.route('/api/detect/training/logs/clear', methods=['POST'])
+def api_detect_training_logs_clear():
+    data_store = app.config['data']
+    training = data_store['training']
+    training['logs'] = []
+    training['_last_transient'] = False
+    return jsonify({'status': 'success'})
+
+
+def _resolve_latest_train_run_dir(yolo_dir: Path, save_dir_hint: str = '', folder_hint: str = '') -> Optional[Path]:
+    yolo_resolved = yolo_dir.resolve()
+    if save_dir_hint:
+        cand = (yolo_resolved / save_dir_hint).resolve()
+        if cand.is_dir() and cand.is_relative_to(yolo_resolved):
+            return cand
+
+    search_roots = []
+    if folder_hint:
+        try:
+            f_dir = _safe_child_path(yolo_resolved, folder_hint) / 'model'
+            if f_dir.is_dir():
+                search_roots.append(f_dir)
+        except ValueError:
+            pass
+    if yolo_resolved.is_dir():
+        for p in yolo_resolved.glob('*/model'):
+            if p.is_dir() and p not in search_roots:
+                search_roots.append(p)
+
+    candidates = []
+    for root in search_roots:
+        for sub in root.iterdir():
+            if sub.is_dir():
+                candidates.append(sub)
+    if not candidates:
+        return None
+    candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    return candidates[0]
+
+
+@app.route('/api/detect/training/artifacts')
+def api_detect_training_artifacts():
+    data_store = app.config['data']
+    yolo_dir = _get_yolo_dir(data_store).resolve()
+    training = data_store.get('training') or {}
+    folder = (request.args.get('folder') or training.get('parameters', {}).get('folder_name') or '').strip()
+    save_dir = (request.args.get('save_dir') or training.get('save_dir') or '').strip()
+
+    run_dir = _resolve_latest_train_run_dir(yolo_dir, save_dir_hint=save_dir, folder_hint=folder)
+    if run_dir is None or not run_dir.is_dir():
+        return jsonify({'status': 'success', 'run_dir': '', 'charts': []})
+
+    chart_names = [
+        ('results.png', 'Training Curves (Loss & mAP)'),
+        ('confusion_matrix_normalized.png', 'Confusion Matrix (Normalized)'),
+        ('confusion_matrix.png', 'Confusion Matrix'),
+        ('PR_curve.png', 'Precision-Recall Curve'),
+        ('F1_curve.png', 'F1-Confidence Curve'),
+        ('labels.jpg', 'Dataset Labels Distribution'),
+        ('val_batch0_pred.jpg', 'Validation Predictions Sample'),
+    ]
+    charts = []
+    rel_run = run_dir.relative_to(yolo_dir).as_posix()
+    for fname, title in chart_names:
+        fpath = run_dir / fname
+        if fpath.is_file():
+            charts.append({
+                'name': fname,
+                'title': title,
+                'rel_path': f"{rel_run}/{fname}",
+                'mtime': int(fpath.stat().st_mtime),
+            })
+    return jsonify({'status': 'success', 'run_dir': rel_run, 'charts': charts})
+
+
+@app.route('/api/detect/training/artifact_image')
+def api_detect_training_artifact_image():
+    data_store = app.config['data']
+    yolo_dir = _get_yolo_dir(data_store).resolve()
+    rel = (request.args.get('path') or '').strip()
+    if not rel:
+        return jsonify({'status': 'error', 'message': 'Missing path'}), 400
+    target = (yolo_dir / rel).resolve()
+    if not target.is_relative_to(yolo_dir) or not target.is_file():
+        return jsonify({'status': 'error', 'message': 'Artifact not found'}), 404
+    if target.suffix.lower() not in {'.png', '.jpg', '.jpeg', '.webp'}:
+        return jsonify({'status': 'error', 'message': 'Unsupported file type'}), 400
+    resp = send_file(str(target))
+    resp.headers['Cache-Control'] = 'no-cache'
+    return resp
 
 
 @app.route('/api/detect/config', methods=['GET', 'POST'])
@@ -851,22 +1311,45 @@ def api_detect_config():
         req_data = request.get_json(silent=True) or {}
         new = {}
         model = req_data.get('model')
-        epochs = req_data.get('epochs')
-        imgsz = req_data.get('imgsz')
-
         if model:
-            new['model/value'] = model
-        if epochs:
-            new['epochs/value'] = int(epochs)
-        if imgsz:
-            new['imgsz/value'] = int(imgsz)
+            cleaned_model = str(model).strip()
+            try:
+                resolve_model_path(cleaned_model, yolo_dir)
+            except (ValueError, FileNotFoundError) as e:
+                return jsonify({'status': 'error', 'message': str(e)}), 400
+            new['model/value'] = cleaned_model
+
+        if req_data.get('epochs') is not None:
+            new['epochs/value'] = max(1, int(req_data['epochs']))
+        if req_data.get('imgsz') is not None:
+            new['imgsz/value'] = max(32, int(req_data['imgsz']))
+        if req_data.get('batch') is not None:
+            b_val = int(req_data['batch'])
+            new['batch/value'] = -1 if b_val < 1 else b_val
+        if req_data.get('patience') is not None:
+            new['patience/value'] = max(0, int(req_data['patience']))
+        if req_data.get('workers') is not None:
+            new['workers/value'] = max(0, min(16, int(req_data['workers'])))
+        if req_data.get('device') is not None:
+            new['device/value'] = str(req_data['device']).strip() or 'auto'
+        if req_data.get('name') is not None:
+            clean_name = re.sub(r'[^A-Za-z0-9_.-]+', '_', str(req_data['name']).strip()).strip('._') or 'train'
+            new['name/value'] = clean_name
+        if req_data.get('exist_ok') is not None:
+            new['exist_ok/value'] = bool(req_data['exist_ok'])
 
         if new:
             yolo_dir.mkdir(parents=True, exist_ok=True)
             json_update(config_path, new, deep='/')
 
     config = _load_training_config(yolo_dir)
-    return jsonify({'status': 'success', 'config': config})
+    return jsonify({
+        'status': 'success',
+        'config': config,
+        'models': list_available_models(yolo_dir),
+        'datasets': _list_exported_datasets(yolo_dir),
+        'hardware': _get_hardware_info(),
+    })
 
 
 ##################### auto-predict ############################

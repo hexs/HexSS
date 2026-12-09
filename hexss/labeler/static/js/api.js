@@ -102,7 +102,6 @@ export async function fetchExportPreview(payload) {
     return await res.json();
 }
 
-
 export async function fetchExportStop() {
     const res = await fetch('/api/detect/export_dataset/stop', {
         method: 'POST'
@@ -114,13 +113,14 @@ export function getExportStreamURL() {
     return '/api/detect/export_dataset/stream';
 }
 
-export async function fetchTrainStart(folderName = 'export_result') {
+export async function fetchTrainStart(folderOrOptions = 'export_result') {
+    const payload = typeof folderOrOptions === 'string'
+        ? { folder_name: folderOrOptions }
+        : { folder_name: 'export_result', ...(folderOrOptions || {}) };
     const res = await fetch('/api/detect/training/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-            folder_name: folderName
-        })
+        body: JSON.stringify(payload)
     });
     return await res.json();
 }
@@ -134,6 +134,25 @@ export async function fetchTrainStop() {
 
 export function getTrainStreamURL() {
     return '/api/detect/training/stream';
+}
+
+export async function fetchTrainLogsClear() {
+    const res = await fetch('/api/detect/training/logs/clear', { method: 'POST' });
+    return await res.json();
+}
+
+export async function fetchTrainArtifacts(folder = '', saveDir = '') {
+    const params = new URLSearchParams();
+    if (folder) params.set('folder', folder);
+    if (saveDir) params.set('save_dir', saveDir);
+    const qs = params.toString();
+    const res = await fetch(`/api/detect/training/artifacts${qs ? '?' + qs : ''}`);
+    return await res.json();
+}
+
+export function getTrainArtifactImageURL(relPath, mtime = 0) {
+    const params = new URLSearchParams({ path: relPath, t: String(mtime || Date.now()) });
+    return `/api/detect/training/artifact_image?${params.toString()}`;
 }
 
 export async function fetchGetConfig() {
@@ -242,4 +261,10 @@ export function uploadMediaFiles(formData, onProgress = null) {
         xhr.onerror = () => reject(new Error('Network error during upload'));
         xhr.send(formData);
     });
+}
+
+export async function fetchJobsStatus() {
+    const res = await fetch('/api/jobs/status');
+    if (!res.ok) throw new Error(`HTTP ${res.status} from /api/jobs/status`);
+    return await res.json();
 }

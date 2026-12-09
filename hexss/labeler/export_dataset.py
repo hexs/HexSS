@@ -107,17 +107,19 @@ def convert_to_detection_datasets(
             continue
         try:
             ds = MediaDataset(p)
-            keys = ds.get_frame_keys()
-            if keys:
-                sources.append((p, keys, ds.is_dir))
-                total_frames += len(keys)
+            all_keys = ds.get_frame_keys()
+            ann_set = set(ds.get_annotated_frame_keys())
+            annotated_keys = [k for k in all_keys if k in ann_set]
+            if annotated_keys:
+                sources.append((p, annotated_keys, all_keys if ds.is_dir else [], ds.is_dir))
+                total_frames += len(annotated_keys)
             ds.release()
         except Exception as e:
             print(f"Error scanning {p}: {e}")
 
     if total_frames == 0:
         if not is_stopped():
-            update_status("No frames found", 0, "error")
+            update_status("No annotated boxes found to export.", 0, "error")
         return
 
     datasets_root = output_path / 'datasets'
@@ -133,14 +135,14 @@ def convert_to_detection_datasets(
 
     def process_source(source_info):
         nonlocal processed_count, exported_base_frames, exported_aug_frames
-        src_path, keys, is_dir = source_info
+        src_path, keys, all_dir_keys, is_dir = source_info
 
         if is_stopped():
             return
 
         ds = MediaDataset(src_path)
         prefix = "_".join(src_path.parts[-2:])
-        stem_counts = Counter(Path(k).stem for k in keys) if is_dir else Counter()
+        stem_counts = Counter(Path(k).stem for k in (all_dir_keys or keys)) if is_dir else Counter()
         duplicate_stems = {s for s, c in stem_counts.items() if c > 1}
         local_rng = random.Random()
 

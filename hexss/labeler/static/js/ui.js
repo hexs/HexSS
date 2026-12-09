@@ -206,19 +206,40 @@ export function renderFrameGrid(frameKeys, annotatedKeys, currentIndex, onJump) 
     if (!dom.frameGridBody) return;
     dom.frameGridBody.innerHTML = '';
 
-    if (!frameKeys || frameKeys.length === 0) {
-        dom.frameGridBody.innerHTML = '<div class="waiting-text">No frames available</div>';
+    const total = frameKeys ? frameKeys.length : 0;
+    const labeledItems = [];
+    if (total > 0 && annotatedKeys && annotatedKeys.size > 0) {
+        for (let idx = 0; idx < total; idx++) {
+            const key = frameKeys[idx];
+            if (annotatedKeys.has(key)) {
+                labeledItems.push({ key, idx });
+            }
+        }
+    }
+
+    if (dom.frameGridTitle) {
+        dom.frameGridTitle.textContent = `Labeled Frames (${labeledItems.length} / ${total})`;
+    }
+
+    if (total === 0) {
+        dom.frameGridBody.innerHTML = '<div class="waiting-text" style="grid-column: 1 / -1;">No frames available</div>';
         return;
     }
 
-    const limit = 400;
-    const displayKeys = frameKeys.slice(0, limit);
-    displayKeys.forEach((key, idx) => {
+    if (labeledItems.length === 0) {
+        dom.frameGridBody.innerHTML = '<div class="waiting-text" style="grid-column: 1 / -1;">No labeled frames yet</div>';
+        return;
+    }
+
+    let activeCard = null;
+    labeledItems.forEach(({ key, idx }) => {
         const card = document.createElement('button');
         card.type = 'button';
-        card.className = 'frame-grid-item';
-        if (annotatedKeys.has(key)) card.classList.add('annotated');
-        if (idx === currentIndex) card.classList.add('current');
+        card.className = 'frame-grid-item annotated';
+        if (idx === currentIndex) {
+            card.classList.add('current');
+            activeCard = card;
+        }
 
         const idxEl = document.createElement('span');
         idxEl.className = 'frame-grid-idx';
@@ -231,19 +252,15 @@ export function renderFrameGrid(frameKeys, annotatedKeys, currentIndex, onJump) 
 
         const statusEl = document.createElement('span');
         statusEl.className = 'frame-grid-badge';
-        statusEl.textContent = annotatedKeys.has(key) ? 'Labeled' : 'Empty';
+        statusEl.textContent = 'Labeled';
 
         card.append(idxEl, nameEl, statusEl);
         card.addEventListener('click', () => onJump(idx));
         dom.frameGridBody.appendChild(card);
     });
 
-    if (frameKeys.length > limit) {
-        const note = document.createElement('div');
-        note.className = 'waiting-text';
-        note.style.gridColumn = '1 / -1';
-        note.textContent = `Showing first ${limit} of ${frameKeys.length} frames. Use timeline slider or Unlabeled Jump for later frames.`;
-        dom.frameGridBody.appendChild(note);
+    if (activeCard) {
+        requestAnimationFrame(() => activeCard.scrollIntoView({ block: 'nearest' }));
     }
 }
 

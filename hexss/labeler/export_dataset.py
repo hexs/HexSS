@@ -1,4 +1,6 @@
+import hashlib
 import random
+import re
 import shutil
 import threading
 import time
@@ -22,18 +24,33 @@ from hexss.json import json_update
 
 # --- Configuration ---
 DEFAULT_SOURCE_DIR = Path('media_source')
+_UNSAFE_STEM_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+
+
+def _sanitize_stem_token(text: str) -> str:
+    cleaned = _UNSAFE_STEM_CHARS.sub('_', str(text)).strip('. ')
+    return cleaned or 'item'
+
+
+def _build_source_export_prefix(src_path: Path, is_dir: bool) -> str:
+    """Build a collision-free source prefix using media type + short name hash."""
+    kind = 'dir' if is_dir else 'vid'
+    raw_id = f"{kind}:{src_path.name}"
+    short_hash = hashlib.sha1(raw_id.encode('utf-8')).hexdigest()[:6]
+    safe_name = _sanitize_stem_token(src_path.name)
+    return f"{safe_name}__{short_hash}"
 
 
 def _build_export_stem(prefix: str, frame_key: str, is_dir: bool, duplicate_stems: set[str]) -> str:
     """Create a collision-free file stem without duplicating extensions like .png.png."""
     if not is_dir:
-        return f"{prefix}_{frame_key}"
+        return f"{prefix}__{_sanitize_stem_token(frame_key)}"
     key_path = Path(frame_key)
-    stem = key_path.stem
-    if stem in duplicate_stems:
-        ext = key_path.suffix.lstrip('.')
-        return f"{prefix}_{stem}_{ext}" if ext else f"{prefix}_{stem}"
-    return f"{prefix}_{stem}"
+    stem = _sanitize_stem_token(key_path.stem)
+    if key_path.stem in duplicate_stems:
+        ext = _sanitize_stem_token(key_path.suffix.lstrip('.'))
+        return f"{prefix}__{stem}_{ext}" if ext else f"{prefix}__{stem}"
+    return f"{prefix}__{stem}"
 
 
 def _format_yolo_lines(box_items: Sequence[BoxItem]) -> str:
@@ -130,10 +147,25 @@ def convert_to_detection_datasets(
         (datasets_root / sub / 'images').mkdir(parents=True, exist_ok=True)
         (datasets_root / sub / 'labels').mkdir(parents=True, exist_ok=True)
 
+    # Deterministic-count shuffled split across all annotated frames
+    all_frame_refs = [
+        (src_idx, fk)
+        for src_idx, (_, keys, _, _) in enumerate(sources)
+        for fk in keys
+    ]
+    if valid_ratio <= 0.0 or total_frames <= 1:
+        valid_count = 0
+    else:
+        valid_count = max(1, min(total_frames - 1, int(round(total_frames * valid_ratio))))
+    split_rng = random.Random()
+    shuffled_refs = list(all_frame_refs)
+    split_rng.shuffle(shuffled_refs)
+    valid_set = set(shuffled_refs[:valid_count])
+
     update_status(f"Processing {total_frames} frames...", 0)
     processed_count = 0
 
-    def process_source(source_info):
+    def process_source(src_idx, source_info):
         nonlocal processed_count, exported_base_frames, exported_aug_frames
         src_path, keys, all_dir_keys, is_dir = source_info
 
@@ -141,7 +173,7 @@ def convert_to_detection_datasets(
             return
 
         ds = MediaDataset(src_path)
-        prefix = "_".join(src_path.parts[-2:])
+        prefix = _build_source_export_prefix(src_path, is_dir)
         stem_counts = Counter(Path(k).stem for k in (all_dir_keys or keys)) if is_dir else Counter()
         duplicate_stems = {s for s, c in stem_counts.items() if c > 1}
         local_rng = random.Random()
@@ -169,7 +201,7 @@ def convert_to_detection_datasets(
                         if box_items:
                             img = ds.read_frame(frame_key)
                             if img is not None:
-                                subset = 'valid' if (valid_ratio > 0 and local_rng.random() < valid_ratio) else 'train'
+                                subset = 'valid' if (src_idx, frame_key) in valid_set else 'train'
                                 fname = _build_export_stem(prefix, frame_key, is_dir, duplicate_stems)
 
                                 img_dir = datasets_root / subset / 'images'
@@ -209,7 +241,7 @@ def convert_to_detection_datasets(
 
     try:
         with ThreadPoolExecutor(max_workers=max(1, int(workers))) as executor:
-            futures = [executor.submit(process_source, s) for s in sources]
+            futures = [executor.submit(process_source, idx, s) for idx, s in enumerate(sources)]
             for f in futures:
                 if is_stopped():
                     break

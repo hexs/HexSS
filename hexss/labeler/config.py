@@ -15,12 +15,12 @@ DEFAULT_YOLO_DIR = DEFAULT_LABELER_DIR / 'YOLO_detect'
 
 
 def build_runtime_data_store(
-    media_dir: Path | str | None = None,
-    yolo_dir: Path | str | None = None,
-    recent_media_dirs: Optional[Iterable[str]] = None,
-    allow_remote_dir_change: bool = False,
-    max_upload_mb: int = 2048,
-    cfg=None,
+        media_dir: Path | str | None = None,
+        yolo_dir: Path | str | None = None,
+        recent_media_dirs: Optional[Iterable[str]] = None,
+        allow_remote_dir_change: bool = False,
+        max_upload_mb: int = 2048,
+        cfg=None,
 ) -> dict:
     """Create a fresh in-memory runtime data_store separated from persisted Config."""
     resolved_media = Path(media_dir or DEFAULT_MEDIA_DIR)

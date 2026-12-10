@@ -19,9 +19,10 @@ export async function fetchFrameKeys(source = null) {
     return await res.json();
 }
 
-export async function fetchUpdateFrame(frameKey, source, signal) {
+export async function fetchUpdateFrame(frameKey, source, signal, model = null) {
     const params = new URLSearchParams({ frame_key: frameKey });
     if (source) params.set('source', source);
+    if (model) params.set('model', model);
     const res = await fetch(`/api/update_frame?${params.toString()}`, { signal });
     if (!res.ok) throw new Error(`Server error: ${res.status}`);
     return await res.json();

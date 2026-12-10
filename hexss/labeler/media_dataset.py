@@ -1,5 +1,6 @@
 import random
 import re
+import shutil
 import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -37,30 +38,24 @@ def dir_has_images(directory: Path) -> bool:
     return False
 
 
-def get_media_list(data_dir: Path) -> List[str]:
-    """List valid image directories and video files in data_dir using natural sort."""
-    data_dir = Path(data_dir)
-    items: List[str] = []
-    if not data_dir.exists() or not data_dir.is_dir():
-        return items
-
-    for path in data_dir.iterdir():
-        if path.name.startswith('.'):
-            continue
-        if path.is_dir():
-            if '_detections' in path.name:
-                continue
-            if dir_has_images(path):
-                items.append(path.name)
-        elif path.is_file():
-            if path.suffix.lower() in VIDEO_EXTENSIONS:
-                items.append(path.name)
-
-    return sorted(items, key=natural_sort_key)
+METADATA_DIR_NAME = '.labeler'
+WORKSPACE_CONFIG_NAME = 'workspace_config.json'
+_MIGRATION_LOCK = threading.RLock()
 
 
-def resolve_annotation_path(source_path: Path) -> Path:
-    """Resolve the annotation JSON path for an image directory or video file."""
+def get_metadata_root(media_dir: Path) -> Path:
+    """Return hidden `.labeler` metadata directory inside media_dir."""
+    return Path(media_dir) / METADATA_DIR_NAME
+
+
+def make_source_storage_key(source_name: str, is_dir: bool) -> str:
+    """Build a collision-free storage key preserving full source name and media kind."""
+    prefix = 'dir' if is_dir else 'video'
+    return f"{prefix}__{source_name}"
+
+
+def _resolve_legacy_annotation_path(source_path: Path) -> Path:
+    """Return legacy flat annotation JSON path in media_source (pre-.labeler layout)."""
     if source_path.is_dir():
         default_json = source_path.parent / f"{source_path.name}.json"
         has_sibling_video = any(
@@ -71,6 +66,202 @@ def resolve_annotation_path(source_path: Path) -> Path:
             return source_path.parent / f"{source_path.name}_dir.json"
         return default_json
     return source_path.with_suffix('.json')
+
+
+def resolve_annotation_path(source_path: Path, is_dir: Optional[bool] = None) -> Path:
+    """Resolve the collision-free annotation JSON path inside `<media_dir>/.labeler/annotations/`."""
+    source_path = Path(source_path)
+    dir_flag = source_path.is_dir() if is_dir is None else bool(is_dir)
+    key = make_source_storage_key(source_path.name, dir_flag)
+    return get_metadata_root(source_path.parent) / 'annotations' / f"{key}.json"
+
+
+def resolve_detection_dir(source_path: Path, is_dir: Optional[bool] = None) -> Path:
+    """Resolve the collision-free detection cache directory inside `<media_dir>/.labeler/detections/`."""
+    source_path = Path(source_path)
+    dir_flag = source_path.is_dir() if is_dir is None else bool(is_dir)
+    key = make_source_storage_key(source_path.name, dir_flag)
+    return get_metadata_root(source_path.parent) / 'detections' / key
+
+
+def resolve_workspace_config_path(media_dir: Path, migrate: bool = True) -> Path:
+    """Resolve `<media_dir>/.labeler/workspace_config.json`, migrating legacy `config.json` if present."""
+    media_dir = Path(media_dir)
+    new_cfg = get_metadata_root(media_dir) / WORKSPACE_CONFIG_NAME
+    legacy_cfg = media_dir / 'config.json'
+    if migrate and legacy_cfg.is_file():
+        with _MIGRATION_LOCK:
+            if legacy_cfg.is_file():
+                try:
+                    raw_legacy = json_load(legacy_cfg, default=None)
+                    if isinstance(raw_legacy, dict) and (
+                            'detection' in raw_legacy or 'classification' in raw_legacy or not raw_legacy
+                    ):
+                        new_cfg.parent.mkdir(parents=True, exist_ok=True)
+                        if not new_cfg.exists():
+                            shutil.move(str(legacy_cfg), str(new_cfg))
+                        else:
+                            cur = json_load(new_cfg, default={'detection': {'names': []}})
+                            cur_names = cur.setdefault('detection', {}).setdefault('names', [])
+                            for n in raw_legacy.get('detection', {}).get('names', []):
+                                if n not in cur_names:
+                                    cur_names.append(n)
+                            json_dump(new_cfg, cur)
+                            legacy_cfg.unlink(missing_ok=True)
+                except OSError as e:
+                    print(f"Warning: failed to migrate legacy workspace config {legacy_cfg}: {e}")
+    return new_cfg
+
+
+def _is_legacy_detection_cache_dir(path: Path) -> bool:
+    """
+    Identify legacy `<source>_detections` cache folders without hiding normal image folders
+    whose names happen to contain '_detections' (unless paired with a sibling source or JSONs).
+    """
+    if not path.name.endswith('_detections'):
+        return False
+    base_name = path.name[:-len('_detections')]
+    if base_name and (path.parent / base_name).exists():
+        return True
+    try:
+        entries = [p for p in path.iterdir() if not p.name.startswith('.')]
+    except OSError:
+        return True
+    if not entries:
+        return True
+    has_json = any(p.is_file() and p.suffix.lower() == '.json' for p in entries)
+    has_img = any(p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS for p in entries)
+    if has_json and not has_img:
+        return True
+    return False
+
+
+def migrate_source_metadata(source_path: Path) -> Tuple[Path, Path]:
+    """
+    Ensure legacy annotation JSON and `<source>_detections` directory for `source_path`
+    are safely migrated into `<media_dir>/.labeler/`. Safe to call repeatedly.
+    """
+    source_path = Path(source_path)
+    if not source_path.exists():
+        return resolve_annotation_path(source_path), resolve_detection_dir(source_path)
+
+    is_dir = source_path.is_dir()
+    new_ann = resolve_annotation_path(source_path, is_dir=is_dir)
+    new_det = resolve_detection_dir(source_path, is_dir=is_dir)
+
+    with _MIGRATION_LOCK:
+        # 1. Migrate legacy annotation JSON (avoiding collision when two videos share a stem)
+        legacy_ann = _resolve_legacy_annotation_path(source_path)
+        if not is_dir:
+            same_stem_videos = sorted(
+                (
+                    p for p in source_path.parent.iterdir()
+                    if p.is_file() and p.stem == source_path.stem and p.suffix.lower() in VIDEO_EXTENSIONS
+                ),
+                key=lambda p: natural_sort_key(p.name),
+            ) if source_path.parent.exists() else [source_path]
+        else:
+            same_stem_videos = []
+
+        # Don't mistake workspace `config.json` for a folder named `config`
+        is_workspace_cfg = False
+        if legacy_ann.name == 'config.json' and legacy_ann.is_file():
+            peek = json_load(legacy_ann, default={})
+            if isinstance(peek, dict) and 'detection' in peek and not any(
+                    isinstance(v, dict) and 'boxes' in v for v in peek.values()
+            ):
+                is_workspace_cfg = True
+
+        if legacy_ann.is_file() and not is_workspace_cfg:
+            try:
+                new_ann.parent.mkdir(parents=True, exist_ok=True)
+                keep_legacy_for_sibling = len(same_stem_videos) > 1 and source_path != same_stem_videos[-1]
+                if not new_ann.exists():
+                    if keep_legacy_for_sibling:
+                        shutil.copy2(str(legacy_ann), str(new_ann))
+                    else:
+                        shutil.move(str(legacy_ann), str(new_ann))
+                else:
+                    old_data = json_load(legacy_ann, default={})
+                    cur_data = json_load(new_ann, default={})
+                    if isinstance(old_data, dict) and isinstance(cur_data, dict):
+                        changed = False
+                        for fk, fval in old_data.items():
+                            if fk not in cur_data:
+                                cur_data[fk] = fval
+                                changed = True
+                        if changed:
+                            json_dump(new_ann, cur_data)
+                    if not keep_legacy_for_sibling:
+                        legacy_ann.unlink(missing_ok=True)
+            except OSError as e:
+                print(f"Warning: failed to migrate annotation {legacy_ann} -> {new_ann}: {e}")
+
+        # 2. Migrate legacy `<source_name>_detections/` directory
+        legacy_det = source_path.parent / f"{source_path.name}_detections"
+        if legacy_det.is_dir():
+            try:
+                if not new_det.exists():
+                    new_det.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(legacy_det), str(new_det))
+                else:
+                    new_det.mkdir(parents=True, exist_ok=True)
+                    for item in legacy_det.iterdir():
+                        dest_item = new_det / item.name
+                        if not dest_item.exists():
+                            shutil.move(str(item), str(dest_item))
+                        elif item.is_file() and item.suffix.lower() == '.json':
+                            item.unlink(missing_ok=True)
+                    try:
+                        next(legacy_det.iterdir())
+                    except StopIteration:
+                        legacy_det.rmdir()
+            except OSError as e:
+                print(f"Warning: failed to migrate detections {legacy_det} -> {new_det}: {e}")
+
+    return new_ann, new_det
+
+
+def migrate_workspace_metadata(data_dir: Path) -> None:
+    """Migrate workspace config and all valid media sources inside `data_dir` into `.labeler/`."""
+    data_dir = Path(data_dir)
+    if not data_dir.exists() or not data_dir.is_dir():
+        return
+    resolve_workspace_config_path(data_dir, migrate=True)
+    for path in list(data_dir.iterdir()):
+        if path.name.startswith('.'):
+            continue
+        if path.is_dir():
+            if _is_legacy_detection_cache_dir(path):
+                continue
+            if dir_has_images(path):
+                migrate_source_metadata(path)
+        elif path.is_file() and path.suffix.lower() in VIDEO_EXTENSIONS:
+            migrate_source_metadata(path)
+
+
+def get_media_list(data_dir: Path) -> List[str]:
+    """List valid image directories and video files in data_dir using natural sort."""
+    data_dir = Path(data_dir)
+    items: List[str] = []
+    if not data_dir.exists() or not data_dir.is_dir():
+        return items
+
+    migrate_workspace_metadata(data_dir)
+
+    for path in data_dir.iterdir():
+        if path.name.startswith('.'):
+            continue
+        if path.is_dir():
+            if _is_legacy_detection_cache_dir(path):
+                continue
+            if dir_has_images(path):
+                items.append(path.name)
+        elif path.is_file():
+            if path.suffix.lower() in VIDEO_EXTENSIONS:
+                items.append(path.name)
+
+    return sorted(items, key=natural_sort_key)
 
 
 def _clamp_xywhn(xywhn: list | tuple) -> List[float]:
@@ -97,9 +288,9 @@ class MediaDataset:
 
         self.is_dir = self.source_path.is_dir()
         self.media_type = 'dir' if self.is_dir else 'video'
-        self.annotation_path = resolve_annotation_path(self.source_path)
+        self.storage_key = make_source_storage_key(self.source_path.name, self.is_dir)
+        self.annotation_path, self.detection_dir = migrate_source_metadata(self.source_path)
         self.annotations: Dict[str, Any] = json_load(self.annotation_path, default={})
-        self.detection_dir = self.source_path.parent / (self.source_path.name + "_detections")
 
         self.cap: Optional[cv2.VideoCapture] = None
         self.fps: float = 0.0
@@ -236,8 +427,8 @@ class MediaDataset:
                 if isinstance(val, dict) and isinstance(val.get('boxes'), dict) and len(val['boxes']) > 0
             ]
 
-    def get_annotation(self, frame_key: str) -> Dict[str, Any]:
-        """Return annotation data and optional AI detections for frame_key."""
+    def get_annotation(self, frame_key: str, active_model: Optional[str] = None) -> Dict[str, Any]:
+        """Return annotation data and normalized multi-model AI detections for frame_key."""
         with self.lock:
             raw = self.annotations.get(frame_key, {})
             data = {
@@ -253,7 +444,13 @@ class MediaDataset:
         det_file = self.detection_dir / f"{frame_key}.json"
         if det_file.exists():
             try:
-                data['detections'] = json_load(det_file)
+                from hexss.labeler.detect_predict import normalize_detection_payload
+                raw_det = json_load(det_file)
+                data['detections'] = normalize_detection_payload(
+                    raw_det,
+                    frame_key=frame_key,
+                    active_model=active_model,
+                )
             except Exception as e:
                 print(f"Error loading detection for {frame_key}: {e}")
         return data

@@ -1,4 +1,4 @@
-import { CONFIG, getColorForLabel } from './config.js';
+import { CONFIG, getColorForLabel, getColorForModel, formatModelShortName } from './config.js';
 import { state } from './state.js';
 
 export const stage = new Konva.Stage({
@@ -195,75 +195,113 @@ export function updateBoxVisual(boxId, labelText) {
     }
 }
 
-export function drawPredictions(preds, onDblClickCallback) {
+export function drawPredictions(predictionsByModel, activeModel, onDblClickCallback, options = {}) {
     predictionGroup.destroyChildren();
 
     const imgW = imageObj.width;
     const imgH = imageObj.height;
-    if (!imgW || imgW === 0 || !preds) return;
+    if (!imgW || imgW === 0 || !predictionsByModel) return;
+
+    const showOtherModels = options.showOtherModels !== false;
+    const activeNorm = String(activeModel || '').trim().replace(/\\/g, '/');
+
+    // Support both new `{ modelName: { boxes: [...] } }` map and legacy array fallback
+    let modelEntries = [];
+    if (Array.isArray(predictionsByModel)) {
+        modelEntries = [[activeNorm || 'legacy/unknown', predictionsByModel]];
+    } else {
+        modelEntries = Object.entries(predictionsByModel).map(([mKey, entry]) => [
+            mKey,
+            Array.isArray(entry) ? entry : (entry?.boxes || []),
+        ]);
+    }
+
+    // Draw non-active models first so the active pink model renders cleanly on top
+    modelEntries.sort(([a], [b]) => {
+        const aIsActive = a === activeNorm ? 1 : 0;
+        const bIsActive = b === activeNorm ? 1 : 0;
+        return aIsActive - bIsActive;
+    });
 
     const scale = stage.scaleX() || 1;
     const invScale = 1 / scale;
 
-    preds.forEach((p, idx) => {
-        const [cx, cy, nw, nh] = p.xywhn || [0, 0, 0, 0];
-        const w = nw * imgW;
-        const h = nh * imgH;
-        const x = (cx * imgW) - (w / 2);
-        const y = (cy * imgH) - (h / 2);
-        const labelText = p.conf !== undefined
-            ? `${p.label || '?'} ${Math.round(Number(p.conf) * 100)}%`
-            : `${p.label || '?'}`;
+    modelEntries.forEach(([modelName, boxes]) => {
+        const isActive = Boolean(activeNorm && modelName === activeNorm);
+        if (!isActive && !showOtherModels) return;
+        if (!Array.isArray(boxes) || boxes.length === 0) return;
 
-        const rect = new Konva.Rect({
-            x, y, width: w, height: h,
-            stroke: CONFIG.predictionColor,
-            strokeWidth: CONFIG.strokeWidth / scale,
-            dash: CONFIG.predictionDash,
-            opacity: CONFIG.predictionOpacity,
-            listening: true,
-            name: `pred_${idx}`
-        });
+        const color = getColorForModel(modelName, activeNorm);
+        const baseOpacity = isActive ? CONFIG.predictionOpacity : (CONFIG.predictionOtherOpacity ?? 0.48);
+        const dash = isActive ? CONFIG.predictionDash : (CONFIG.predictionOtherDash || [6, 5]);
+        const shortName = formatModelShortName(modelName);
+        const showModelPrefix = !isActive || modelEntries.length > 1;
 
-        const badge = new Konva.Label({
-            x,
-            y: Math.max(0, y - (20 * invScale)),
-            opacity: 0.8,
-            listening: false,
-            scaleX: invScale,
-            scaleY: invScale
-        });
-        badge.add(new Konva.Tag({
-            fill: CONFIG.predictionColor,
-            cornerRadius: 2
-        }));
-        badge.add(new Konva.Text({
-            text: labelText,
-            fontSize: 11,
-            fontFamily: 'Segoe UI, Arial, sans-serif',
-            fontStyle: 'bold',
-            fill: '#ffffff',
-            padding: 2
-        }));
+        boxes.forEach((p, idx) => {
+            const [cx, cy, nw, nh] = p.xywhn || [0, 0, 0, 0];
+            const w = nw * imgW;
+            const h = nh * imgH;
+            const x = (cx * imgW) - (w / 2);
+            const y = (cy * imgH) - (h / 2);
+            const confStr = p.conf !== undefined ? ` ${Math.round(Number(p.conf) * 100)}%` : '';
+            const labelText = showModelPrefix
+                ? `[${shortName}] ${p.label || '?'}${confStr}`
+                : `${p.label || '?'}${confStr}`;
 
-        rect.on('mouseenter', () => {
-            document.body.style.cursor = 'pointer';
-            rect.opacity(0.85);
-            badge.opacity(1);
-            layer.batchDraw();
-        });
-        rect.on('mouseleave', () => {
-            document.body.style.cursor = state.currentTool === 'rect' ? 'crosshair' : 'default';
-            rect.opacity(CONFIG.predictionOpacity);
-            badge.opacity(0.8);
-            layer.batchDraw();
-        });
-        rect.on('dblclick', () => {
-            if (onDblClickCallback) onDblClickCallback(p, idx);
-        });
+            const rect = new Konva.Rect({
+                x, y, width: w, height: h,
+                stroke: color,
+                strokeWidth: CONFIG.strokeWidth / scale,
+                dash,
+                opacity: baseOpacity,
+                listening: true,
+                name: `pred_${modelName}_${idx}`
+            });
 
-        predictionGroup.add(rect);
-        predictionGroup.add(badge);
+            const badge = new Konva.Label({
+                x,
+                y: Math.max(0, y - (20 * invScale)),
+                opacity: isActive ? 0.92 : 0.72,
+                listening: false,
+                scaleX: invScale,
+                scaleY: invScale
+            });
+            badge.add(new Konva.Tag({
+                fill: color,
+                cornerRadius: 2
+            }));
+            badge.add(new Konva.Text({
+                text: labelText,
+                fontSize: 11,
+                fontFamily: 'Segoe UI, Arial, sans-serif',
+                fontStyle: 'bold',
+                fill: '#111111',
+                padding: 2
+            }));
+            // Keep white text on magenta/dark tags for high contrast
+            if (isActive || color === '#b388ff') {
+                badge.getText().fill('#ffffff');
+            }
+
+            rect.on('mouseenter', () => {
+                document.body.style.cursor = 'pointer';
+                rect.opacity(0.95);
+                badge.opacity(1);
+                layer.batchDraw();
+            });
+            rect.on('mouseleave', () => {
+                document.body.style.cursor = state.currentTool === 'rect' ? 'crosshair' : 'default';
+                rect.opacity(baseOpacity);
+                badge.opacity(isActive ? 0.92 : 0.72);
+                layer.batchDraw();
+            });
+            rect.on('dblclick', () => {
+                if (onDblClickCallback) onDblClickCallback(p, idx, modelName);
+            });
+
+            predictionGroup.add(rect);
+            predictionGroup.add(badge);
+        });
     });
 }
 

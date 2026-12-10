@@ -16,6 +16,8 @@ export const state = {
     startPos: null,
     annotations: {},
     predictions: [],
+    predictionsByModel: {},
+    showOtherModels: true,
     autoFit: true,
     isPlaying: false,
     playTimer: null,

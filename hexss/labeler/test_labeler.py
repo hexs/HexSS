@@ -19,7 +19,13 @@ from hexss.labeler.config import (
     build_runtime_data_store,
 )
 from hexss.labeler.export_dataset import convert_to_detection_datasets
-from hexss.labeler.media_dataset import MediaDataset, get_media_list, resolve_annotation_path
+from hexss.labeler.media_dataset import (
+    MediaDataset,
+    get_media_list,
+    resolve_annotation_path,
+    resolve_detection_dir,
+    resolve_workspace_config_path,
+)
 from hexss.pyconfig import Config
 
 
@@ -80,9 +86,72 @@ class TestDrawApp2(unittest.TestCase):
         self.assertEqual(items, ['cam.v2', 'clip', 'clip.mp4'])
 
     def test_resolve_annotation_path_avoids_collisions(self):
-        self.assertEqual(resolve_annotation_path(self.img_dir), self.media_dir / 'cam.v2.json')
-        self.assertEqual(resolve_annotation_path(self.video_path), self.media_dir / 'clip.json')
-        self.assertEqual(resolve_annotation_path(self.colliding_dir), self.media_dir / 'clip_dir.json')
+        ann_root = self.media_dir / '.labeler' / 'annotations'
+        self.assertEqual(resolve_annotation_path(self.img_dir), ann_root / 'dir__cam.v2.json')
+        self.assertEqual(resolve_annotation_path(self.video_path), ann_root / 'video__clip.mp4.json')
+        self.assertEqual(resolve_annotation_path(self.colliding_dir), ann_root / 'dir__clip.json')
+
+        # Even two videos sharing the same stem (.mp4 vs .avi) and a folder named `config` never collide
+        avi_path = self.media_dir / 'clip.avi'
+        cfg_dir = self.media_dir / 'config'
+        cfg_dir.mkdir()
+        self.assertNotEqual(
+            resolve_annotation_path(self.video_path, is_dir=False),
+            resolve_annotation_path(avi_path, is_dir=False),
+        )
+        self.assertEqual(resolve_annotation_path(cfg_dir), ann_root / 'dir__config.json')
+        self.assertEqual(
+            resolve_workspace_config_path(self.media_dir, migrate=False),
+            self.media_dir / '.labeler' / 'workspace_config.json',
+        )
+
+    def test_legacy_metadata_auto_migration_and_special_names(self):
+        # 1. Legacy workspace config.json + folder named `config` with images
+        (self.media_dir / 'config.json').write_text(
+            json.dumps({'detection': {'names': ['th', 'us']}}),
+            encoding='utf-8',
+        )
+        cfg_img_dir = self.media_dir / 'config'
+        cfg_img_dir.mkdir()
+        _write_test_image(cfg_img_dir / 'Screenshot 2026-12-09 142042.png')
+
+        # 2. Legacy flat video JSON + `<video>_detections` directory
+        (self.media_dir / 'clip.json').write_text(
+            json.dumps({'0': {'boxes': {'b1': {'xywhn': [0.5, 0.5, 0.2, 0.2], 'detection': {'label': 'th'}}}}}),
+            encoding='utf-8',
+        )
+        legacy_vid_det = self.media_dir / 'clip.mp4_detections'
+        legacy_vid_det.mkdir()
+        (legacy_vid_det / '0.json').write_text(
+            json.dumps({'frame_id': '0', 'size': [48, 64], 'names': ['th'], 'result': {'boxes': []}}),
+            encoding='utf-8',
+        )
+
+        # 3. Normal image folder whose name contains `_detections` in the middle should NOT be hidden
+        custom_det_named_dir = self.media_dir / 'my_detections_set1'
+        custom_det_named_dir.mkdir()
+        _write_test_image(custom_det_named_dir / 'img 01.png')
+
+        items = get_media_list(self.media_dir)
+        self.assertIn('config', items)
+        self.assertIn('my_detections_set1', items)
+
+        # Legacy files should have migrated cleanly into `.labeler/`
+        ws_cfg_path = resolve_workspace_config_path(self.media_dir)
+        self.assertTrue(ws_cfg_path.is_file())
+        self.assertFalse((self.media_dir / 'config.json').exists())
+        self.assertEqual(json.loads(ws_cfg_path.read_text(encoding='utf-8'))['detection']['names'], ['th', 'us'])
+
+        vid_ds = MediaDataset(self.video_path)
+        self.assertEqual(vid_ds.get_annotated_frame_keys(), ['0'])
+        self.assertFalse((self.media_dir / 'clip.json').exists())
+        self.assertFalse(legacy_vid_det.exists())
+        self.assertTrue((resolve_detection_dir(self.video_path) / '0.json').is_file())
+        vid_ds.release()
+
+        cfg_ds = MediaDataset(cfg_img_dir)
+        self.assertEqual(cfg_ds.get_annotated_frame_keys(), [])
+        cfg_ds.release()
 
     def test_image_dir_dataset_operations_and_concurrency(self):
         ds = MediaDataset(self.img_dir)
@@ -155,6 +224,27 @@ class TestDrawApp2(unittest.TestCase):
         self.assertEqual(imgs[0].stem, lbls[0].stem)
         cfg = json.loads((out_dir / 'config.json').read_text(encoding='utf-8'))
         self.assertEqual(cfg['names'], ['obj'])
+
+        # Ensure `a_b/c.png` and `a/b_c.png` do not overwrite each other during multi-source export
+        dir_ab = self.media_dir / 'a_b'
+        dir_a = self.media_dir / 'a'
+        dir_ab.mkdir()
+        dir_a.mkdir()
+        _write_test_image(dir_ab / 'c.png')
+        _write_test_image(dir_a / 'b_c.png')
+        ds_ab = MediaDataset(dir_ab)
+        ds_ab.update_box('c.png', 'b1', [0.5, 0.5, 0.2, 0.2], detection_label='obj')
+        ds_ab.release()
+        ds_a = MediaDataset(dir_a)
+        ds_a.update_box('b_c.png', 'b1', [0.5, 0.5, 0.2, 0.2], detection_label='obj')
+        ds_a.release()
+
+        out_dir2 = self.yolo_dir / 'collision_export'
+        prog2 = {'status': 'idle', 'result': {'percent': 0, 'message': ''}}
+        convert_to_detection_datasets([dir_ab, dir_a], out_dir2, valid_ratio=0.0, workers=2, progress_data=prog2)
+        self.assertEqual(prog2['status'], 'completed')
+        exported_pngs = list((out_dir2 / 'datasets' / 'train' / 'images').glob('*.png'))
+        self.assertEqual(len(exported_pngs), 2)
 
     def test_flask_api_endpoints(self):
         app.config['data'] = {
@@ -326,23 +416,78 @@ class TestDrawApp2(unittest.TestCase):
                 time.sleep(0.05)
             self.assertEqual(app.config['data']['predict']['status'], 'completed')
 
-        # Frame update should include detections
-        res = client.get('/api/update_frame?source=cam.v2&frame_key=frame_2.jpg')
-        self.assertEqual(res.status_code, 200)
-        boxes = res.get_json()['annotation']['detections']['result']['boxes']
-        self.assertEqual(len(boxes), 1)
-        self.assertEqual(boxes[0]['label'], 'car')
+        # Predict a second model (`last.pt`) on `frame_2.jpg` — must coexist with `best.pt`!
+        class _FakeBox2:
+            def __init__(self):
+                self.xywhn = _FakeTensor([[0.3, 0.3, 0.2, 0.2]])
+                self.conf = _FakeTensor([0.95])
+                self.cls = _FakeTensor([0])
 
-        # Dismiss single box then clear remaining
+        class _FakeResult2:
+            names = {0: 'th'}
+            boxes = [_FakeBox2()]
+
+        class _FakeYOLO2:
+            def predict(self, *args, **kwargs):
+                return [_FakeResult2()]
+
+        with patch.object(detect_predict, 'load_yolo_model', return_value=_FakeYOLO2()):
+            res = client.post('/api/detect/predict/start', json={
+                'source': 'cam.v2',
+                'model': 'exp_test/model/train/weights/last.pt',
+                'conf': 0.5,
+                'mode': 'frame',
+                'frame_key': 'frame_2.jpg',
+                'overwrite': True,
+            })
+            self.assertEqual(res.status_code, 200)
+            for _ in range(40):
+                if app.config['data']['predict']['status'] in ('completed', 'error'):
+                    break
+                time.sleep(0.05)
+            self.assertEqual(app.config['data']['predict']['status'], 'completed')
+
+        # Frame update should include BOTH models in `detections.models`
+        res = client.get(
+            '/api/update_frame?source=cam.v2&frame_key=frame_2.jpg'
+            '&model=exp_test/model/train/weights/best.pt'
+        )
+        self.assertEqual(res.status_code, 200)
+        det_payload = res.get_json()['annotation']['detections']
+        self.assertEqual(det_payload['version'], 2)
+        self.assertIn('exp_test/model/train/weights/best.pt', det_payload['models'])
+        self.assertIn('exp_test/model/train/weights/last.pt', det_payload['models'])
+        self.assertEqual(det_payload['result']['boxes'][0]['label'], 'car')
+
+        # Requesting an unpredicted model (e.g. yolo11n.pt) returns empty `result.boxes` while keeping `models`
+        res_unpred = client.get('/api/update_frame?source=cam.v2&frame_key=frame_2.jpg&model=yolo11n.pt')
+        det_unpred = res_unpred.get_json()['annotation']['detections']
+        self.assertEqual(det_unpred['result']['boxes'], [])
+        self.assertEqual(len(det_unpred['models']), 2)
+
+        # Dismiss single box from `best.pt` on `frame_2.jpg` -> `last.pt` must remain intact!
         res = client.post('/api/detect/predict/dismiss', json={
             'source': 'cam.v2',
             'frame_key': 'frame_2.jpg',
+            'model': 'exp_test/model/train/weights/best.pt',
             'index': 0,
         })
         self.assertEqual(res.status_code, 200)
-        self.assertEqual(res.get_json()['remaining'], [])
+        dismiss_body = res.get_json()
+        self.assertEqual(dismiss_body['remaining'], [])
+        self.assertNotIn('exp_test/model/train/weights/best.pt', dismiss_body['detections']['models'])
+        self.assertIn('exp_test/model/train/weights/last.pt', dismiss_body['detections']['models'])
 
-        res = client.post('/api/detect/predict/clear', json={'source': 'cam.v2'})
+        # Clear only `last.pt` across source (removes 1 entry on frame_2.jpg; `best.pt` still on 2 other frames)
+        res = client.post('/api/detect/predict/clear', json={
+            'source': 'cam.v2',
+            'model': 'exp_test/model/train/weights/last.pt',
+        })
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.get_json()['removed'], 1)
+
+        # Clear all remaining predictions across source (2 frames left from `best.pt`)
+        res = client.post('/api/detect/predict/clear', json={'source': 'cam.v2', 'all_models': True})
         self.assertEqual(res.status_code, 200)
         self.assertEqual(res.get_json()['removed'], 2)
 

@@ -1,4 +1,4 @@
-import {CONFIG, getColorForLabel} from './config.js';
+import {CONFIG, getColorForLabel, getColorForModel, formatModelShortName} from './config.js';
 import {state, dom, isFetching, setFetching, newAbortController, abortPendingFetch} from './state.js';
 import * as api from './api.js';
 import * as canvas from './canvas.js';
@@ -107,7 +107,8 @@ async function updateFrame(index, isNewMedia = false) {
     if (parseInt(dom.slider.value, 10) !== attemptIndex) dom.slider.value = attemptIndex;
 
     try {
-        const data = await api.fetchUpdateFrame(frameKey, state.source, signal);
+        const activeModel = getSelectedPredictModel();
+        const data = await api.fetchUpdateFrame(frameKey, state.source, signal, activeModel);
 
         state.currentIndex = attemptIndex;
         state.undoStack = [];
@@ -116,13 +117,7 @@ async function updateFrame(index, isNewMedia = false) {
 
         if (data && data.status === 'success') {
             state.annotations = data.annotation.boxes || {};
-            if (data.annotation.detections &&
-                data.annotation.detections.result &&
-                data.annotation.detections.result.boxes) {
-                state.predictions = data.annotation.detections.result.boxes;
-            } else {
-                state.predictions = [];
-            }
+            ingestDetectionsPayload(data.annotation.detections);
             syncAnnotatedKeyStatus(frameKey);
             ui.updateInfoPanel(frameKey, state.annotations, {
                 onDelete: deleteBox,
@@ -155,12 +150,16 @@ async function updateFrame(index, isNewMedia = false) {
 }
 
 function redrawCanvasBoxes() {
+    const activeModel = getSelectedPredictModel();
     canvas.drawAnnotations(state.annotations);
-    canvas.drawPredictions(state.predictions, convertPredictionToBox);
+    canvas.drawPredictions(state.predictionsByModel, activeModel, convertPredictionToBox, {
+        showOtherModels: state.showOtherModels
+    });
     canvas.boxGroup.getChildren().forEach(child => {
         if (child.getAttr('kind') === 'rect') attachBoxEvents(child);
     });
     updatePredictButtons();
+    renderPredictModelLegend();
     canvas.layer.batchDraw();
 }
 
@@ -174,11 +173,12 @@ async function ensureLabelRegistered(label) {
     }
 }
 
-async function convertPredictionToBox(predData, predIdx = null) {
+async function convertPredictionToBox(predData, predIdx = null, predModel = null) {
     const prevSnapshot = cloneBoxes(state.annotations);
     const newId = nextBoxId();
     const label = predData.label || getActiveLabel();
     const fk = state.frameKeys[state.currentIndex];
+    const sourceModel = predModel || predData.model || getSelectedPredictModel();
     state.annotations[newId] = {xywhn: predData.xywhn, detection: {label}};
     try {
         await api.postUpdateBox({
@@ -193,11 +193,16 @@ async function convertPredictionToBox(predData, predIdx = null) {
             const dismissRes = await api.fetchPredictDismiss({
                 source: state.source,
                 frame_key: fk,
+                model: sourceModel,
                 index: predIdx
             });
-            state.predictions = dismissRes?.remaining || state.predictions.filter((_, i) => i !== predIdx);
-        } else {
-            state.predictions = state.predictions.filter(p => p !== predData);
+            if (dismissRes?.detections) {
+                ingestDetectionsPayload(dismissRes.detections);
+            } else if (state.predictionsByModel[sourceModel]?.boxes) {
+                state.predictionsByModel[sourceModel].boxes =
+                    state.predictionsByModel[sourceModel].boxes.filter((_, i) => i !== predIdx);
+                syncActiveModelPredictions();
+            }
         }
         pushUndoSnapshot(prevSnapshot);
         syncAnnotatedKeyStatus(fk);
@@ -1870,6 +1875,8 @@ function setTrainUIState(uiState) {
 const predictModelSelect = document.getElementById('predictModel');
 const btnRefreshModels = document.getElementById('btn-refresh-models');
 const predictConfInput = document.getElementById('predictConf');
+const chkShowOtherModels = document.getElementById('predictShowOtherModels');
+const predictModelLegend = document.getElementById('predictModelLegend');
 const btnPredictFrame = document.getElementById('btn-predict-frame');
 const btnPredictAll = document.getElementById('btn-predict-all');
 const btnAcceptAll = document.getElementById('btn-accept-all');
@@ -1884,6 +1891,87 @@ const btnQuickAccept = document.getElementById('btn-quick-accept');
 const quickAcceptCount = document.getElementById('quick-accept-count');
 
 let predictEventSource = null;
+
+function getSelectedPredictModel() {
+    return (predictModelSelect?.value || 'yolo11m.pt').trim().replace(/\\/g, '/');
+}
+
+function syncActiveModelPredictions() {
+    const active = getSelectedPredictModel();
+    const entry = state.predictionsByModel?.[active];
+    state.predictions = Array.isArray(entry?.boxes) ? entry.boxes : [];
+}
+
+function ingestDetectionsPayload(det) {
+    if (!det || typeof det !== 'object') {
+        state.predictionsByModel = {};
+        state.predictions = [];
+        return;
+    }
+    if (det.models && typeof det.models === 'object') {
+        state.predictionsByModel = det.models;
+    } else if (det.result && Array.isArray(det.result.boxes)) {
+        const legacyKey = det.model || 'legacy/unknown';
+        state.predictionsByModel = {
+            [legacyKey]: {model: legacyKey, boxes: det.result.boxes}
+        };
+    } else {
+        state.predictionsByModel = {};
+    }
+    syncActiveModelPredictions();
+}
+
+function renderPredictModelLegend() {
+    if (!predictModelLegend) return;
+    const active = getSelectedPredictModel();
+    const entries = Object.entries(state.predictionsByModel || {});
+    predictModelLegend.innerHTML = '';
+
+    if (entries.length === 0) {
+        predictModelLegend.style.display = 'none';
+        return;
+    }
+    predictModelLegend.style.display = 'flex';
+
+    // Put active model first if present
+    entries.sort(([a], [b]) => (a === active ? -1 : b === active ? 1 : a.localeCompare(b)));
+
+    entries.forEach(([modelName, entry]) => {
+        const boxCount = Array.isArray(entry?.boxes) ? entry.boxes.length : 0;
+        const isActive = modelName === active;
+        const color = getColorForModel(modelName, active);
+
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = 'pred-model-chip' + (isActive ? ' active' : '');
+        chip.style.setProperty('--pred-color', color);
+        chip.title = `${modelName} (${boxCount} box${boxCount === 1 ? '' : 'es'}) — Click to select`;
+
+        const dot = document.createElement('span');
+        dot.className = 'pred-model-dot';
+        dot.style.backgroundColor = color;
+
+        const txt = document.createElement('span');
+        txt.className = 'pred-model-name';
+        txt.textContent = `${formatModelShortName(modelName)} (${boxCount})`;
+
+        chip.append(dot, txt);
+        chip.addEventListener('click', () => {
+            if (!predictModelSelect) return;
+            const hasOpt = Array.from(predictModelSelect.options).some(o => o.value === modelName);
+            if (!hasOpt) {
+                const extra = document.createElement('option');
+                extra.value = modelName;
+                extra.textContent = modelName;
+                predictModelSelect.appendChild(extra);
+            }
+            predictModelSelect.value = modelName;
+            syncActiveModelPredictions();
+            redrawCanvasBoxes();
+        });
+        predictModelLegend.appendChild(chip);
+    });
+}
 
 function updatePredictButtons() {
     const count = (state.predictions || []).length;
@@ -1936,9 +2024,9 @@ async function refreshCurrentFramePredictions() {
     if (state.currentIndex < 0 || state.currentIndex >= state.frameKeys.length) return;
     const fk = state.frameKeys[state.currentIndex];
     try {
-        const data = await api.fetchUpdateFrame(fk, state.source);
+        const data = await api.fetchUpdateFrame(fk, state.source, undefined, getSelectedPredictModel());
         if (data?.status === 'success') {
-            state.predictions = data.annotation?.detections?.result?.boxes || [];
+            ingestDetectionsPayload(data.annotation?.detections);
             redrawCanvasBoxes();
         }
     } catch (e) {
@@ -2059,32 +2147,75 @@ async function acceptAllPredictions() {
         }
         pushUndoSnapshot(prevSnapshot);
         await applyFrameBoxesState(merged);
-        await api.fetchPredictDismiss({source: state.source, frame_key: fk});
-        state.predictions = [];
+        const activeModel = getSelectedPredictModel();
+        const dismissRes = await api.fetchPredictDismiss({
+            source: state.source,
+            frame_key: fk,
+            model: activeModel
+        });
+        if (dismissRes?.detections) {
+            ingestDetectionsPayload(dismissRes.detections);
+        } else {
+            delete state.predictionsByModel[activeModel];
+            syncActiveModelPredictions();
+        }
         redrawCanvasBoxes();
     } catch (e) {
         console.error('Accept all predictions failed:', e);
     }
 }
 
-async function clearPredictionsHandler(allFrames = false) {
+async function clearPredictionsHandler(allFrames = false, allModels = false) {
     if (!state.source) return;
-    if (allFrames && !confirm(`Clear cached AI predictions for ALL frames of "${state.source}"?`)) return;
+    const activeModel = getSelectedPredictModel();
+    const scopeText = allModels ? 'ALL models' : `model "${activeModel}"`;
+    if (allFrames && !confirm(`Clear cached AI predictions (${scopeText}) for ALL frames of "${state.source}"?`)) return;
+    if (!allFrames && allModels && !confirm(`Clear cached AI predictions for ALL models on current frame?`)) return;
     const fk = allFrames ? null : state.frameKeys[state.currentIndex];
     try {
-        await api.fetchPredictClear({source: state.source, frame_key: fk});
-        state.predictions = [];
+        const res = await api.fetchPredictClear({
+            source: state.source,
+            frame_key: fk,
+            model: allModels ? null : activeModel,
+            all_models: allModels
+        });
+        if (allModels || allFrames) {
+            if (allModels) {
+                state.predictionsByModel = {};
+            } else {
+                delete state.predictionsByModel[activeModel];
+            }
+            syncActiveModelPredictions();
+        } else if (res?.detections) {
+            ingestDetectionsPayload(res.detections);
+        } else {
+            delete state.predictionsByModel[activeModel];
+            syncActiveModelPredictions();
+        }
         redrawCanvasBoxes();
     } catch (e) {
         console.error('Clear predictions failed:', e);
     }
 }
 
+if (predictModelSelect) {
+    predictModelSelect.addEventListener('change', () => {
+        syncActiveModelPredictions();
+        redrawCanvasBoxes();
+    });
+}
+if (chkShowOtherModels) {
+    chkShowOtherModels.checked = Boolean(state.showOtherModels);
+    chkShowOtherModels.addEventListener('change', () => {
+        state.showOtherModels = Boolean(chkShowOtherModels.checked);
+        redrawCanvasBoxes();
+    });
+}
 if (btnRefreshModels) btnRefreshModels.addEventListener('click', loadPredictModels);
 if (btnPredictFrame) btnPredictFrame.addEventListener('click', () => startPredict('frame'));
 if (btnPredictAll) btnPredictAll.addEventListener('click', () => startPredict('all'));
 if (btnAcceptAll) btnAcceptAll.addEventListener('click', acceptAllPredictions);
-if (btnClearPreds) btnClearPreds.addEventListener('click', (e) => clearPredictionsHandler(e.shiftKey));
+if (btnClearPreds) btnClearPreds.addEventListener('click', (e) => clearPredictionsHandler(e.shiftKey, e.altKey || e.ctrlKey));
 if (btnPredictStop) btnPredictStop.addEventListener('click', () => api.fetchPredictStop());
 if (btnQuickPredict) btnQuickPredict.addEventListener('click', () => startPredict('frame'));
 if (btnQuickAccept) btnQuickAccept.addEventListener('click', acceptAllPredictions);
@@ -2276,6 +2407,8 @@ async function refreshMediaSourceList(forceSelect = null) {
             state.currentIndex = -1;
             state.annotations = {};
             state.predictions = [];
+            state.predictionsByModel = {};
+            renderPredictModelLegend();
             updateMediaTypeBadge();
             dom.slider.disabled = true;
             dom.status.innerText = 'No media in folder';

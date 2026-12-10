@@ -28,17 +28,20 @@ from hexss.labeler.detect_predict import (
     clear_predictions,
     dismiss_prediction,
     list_available_models,
+    normalize_model_key,
     predict_task,
     resolve_model_path,
 )
 from hexss.labeler.export_dataset import convert_to_detection_datasets
 from hexss.labeler.media_dataset import (
     IMAGE_EXTENSIONS,
+    METADATA_DIR_NAME,
     VIDEO_EXTENSIONS,
     MediaDataset,
     dir_has_images,
     get_media_list,
     natural_sort_key,
+    resolve_workspace_config_path,
 )
 from hexss.labeler.augmentation import (
     apply_sampled_params,
@@ -294,11 +297,11 @@ def _is_transient_progress_line(msg: str) -> bool:
 
 
 def _append_train_log(
-    training: dict,
-    msg: str,
-    *,
-    is_cr: bool = False,
-    base_dir: Optional[Path] = None,
+        training: dict,
+        msg: str,
+        *,
+        is_cr: bool = False,
+        base_dir: Optional[Path] = None,
 ) -> str:
     cleaned = _clean_yolo_log_line(msg, base_dir=base_dir)
     if not cleaned:
@@ -591,6 +594,7 @@ def api_update_frame():
     data: dict = app.config['data']
     source = request.args.get('source')
     frame_key = request.args.get('frame_key')
+    active_model = request.args.get('model') or None
 
     if not frame_key:
         return jsonify({'status': 'error', 'message': 'Missing frame_key'}), 400
@@ -612,7 +616,7 @@ def api_update_frame():
             'source': media.source_path.name,
             'media_type': media.media_type,
             'frame_key': frame_key,
-            'annotation': media.get_annotation(frame_key)
+            'annotation': media.get_annotation(frame_key, active_model=active_model)
         })
     except Exception as e:
         print(f"Frame Read Error: {e}")
@@ -773,7 +777,7 @@ def api_remove_box():
 def api_load_detection_label():
     data_store: dict = app.config['data']
     media_dir = Path(data_store['media_dir'])
-    config_path = media_dir / 'config.json'
+    config_path = resolve_workspace_config_path(media_dir, migrate=True)
     config = json_load(config_path, {'detection': {'names': []}}, True)
     names = config.setdefault('detection', {}).setdefault('names', [])
 
@@ -854,6 +858,7 @@ def api_jobs_status():
         'predict': {
             'status': _normalize_job_status(prd),
             'source': prd_params.get('source', ''),
+            'model': prd_params.get('model', 'yolo11m.pt'),
             'mode': prd_params.get('mode', 'frame'),
             'progress': prd_res.get('percent', 0),
             'processed': prd_res.get('processed', 0),
@@ -1394,11 +1399,12 @@ def api_detect_predict_start():
         return jsonify({'status': 'error', 'message': 'No media loaded'}), 400
 
     yolo_dir = _get_yolo_dir(data_store)
-    model_name = req.get('model') or 'yolo11m.pt'
+    raw_model_name = req.get('model') or 'yolo11m.pt'
     try:
-        model_path = resolve_model_path(model_name, yolo_dir)
+        model_path = resolve_model_path(raw_model_name, yolo_dir)
     except (ValueError, FileNotFoundError) as e:
         return jsonify({'status': 'error', 'message': str(e)}), 400
+    model_name = normalize_model_key(raw_model_name)
 
     mode = req.get('mode', 'frame')
     if mode not in ('frame', 'all'):
@@ -1486,6 +1492,9 @@ def api_detect_predict_clear():
     req = request.get_json(silent=True) or {}
     source = req.get('source')
     frame_key = req.get('frame_key')
+    raw_model = req.get('model')
+    all_models = bool(req.get('all_models', False))
+    target_model = None if all_models or not raw_model else normalize_model_key(raw_model)
 
     try:
         media = _get_dataset(data_store, source)
@@ -1495,8 +1504,16 @@ def api_detect_predict_clear():
     if media is None:
         return jsonify({'status': 'error', 'message': 'No media loaded'}), 400
 
-    removed = clear_predictions(media.detection_dir, frame_key=frame_key)
-    return jsonify({'status': 'success', 'removed': removed})
+    removed = clear_predictions(media.detection_dir, frame_key=frame_key, model_name=target_model)
+    detections = (
+        media.get_annotation(frame_key, active_model=raw_model).get('detections')
+        if frame_key else None
+    )
+    return jsonify({
+        'status': 'success',
+        'removed': removed,
+        'detections': detections,
+    })
 
 
 @app.route('/api/detect/predict/dismiss', methods=['POST'])
@@ -1506,6 +1523,7 @@ def api_detect_predict_dismiss():
     source = req.get('source')
     frame_key = req.get('frame_key')
     index = req.get('index', None)
+    raw_model = req.get('model')
 
     if not frame_key:
         return jsonify({'status': 'error', 'message': 'Missing frame_key'}), 400
@@ -1518,12 +1536,18 @@ def api_detect_predict_dismiss():
     if media is None:
         return jsonify({'status': 'error', 'message': 'No media loaded'}), 400
 
-    remaining = dismiss_prediction(
+    updated_det = dismiss_prediction(
         media.detection_dir,
         frame_key,
         int(index) if index is not None else None,
+        model_name=raw_model,
     )
-    return jsonify({'status': 'success', 'remaining': remaining})
+    remaining_boxes = updated_det.get('result', {}).get('boxes', [])
+    return jsonify({
+        'status': 'success',
+        'remaining': remaining_boxes,
+        'detections': updated_det,
+    })
 
 
 ##################### workspace & upload ############################
@@ -1541,7 +1565,7 @@ def _sanitize_upload_name(raw_name: str) -> str:
         raise ValueError("Empty name")
     base = Path(raw_name.replace('\\', '/')).name.strip()
     cleaned = _WIN_INVALID_CHARS.sub('_', base).strip('. ')
-    if not cleaned or cleaned in {'.', '..'}:
+    if not cleaned or cleaned in {'.', '..'} or cleaned.lower() == METADATA_DIR_NAME.lower():
         raise ValueError(f"Invalid filename: {raw_name!r}")
     stem = cleaned.split('.')[0].upper()
     if stem in _WIN_RESERVED_NAMES:
@@ -1761,8 +1785,6 @@ def api_media_create_dir():
 
     try:
         folder_name = _sanitize_upload_name(raw_name)
-        if '_detections' in folder_name:
-            raise ValueError("Folder name cannot contain '_detections'")
         target = _safe_child_path(media_dir, folder_name)
         target.mkdir(parents=True, exist_ok=True)
         return jsonify({
@@ -1796,8 +1818,6 @@ def api_media_upload():
     if raw_target_dir:
         try:
             safe_target_dir = _sanitize_upload_name(raw_target_dir)
-            if '_detections' in safe_target_dir:
-                raise ValueError("Target folder name cannot contain '_detections'")
         except ValueError as e:
             return jsonify({'status': 'error', 'message': str(e)}), 400
 

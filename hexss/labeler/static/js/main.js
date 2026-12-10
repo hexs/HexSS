@@ -589,7 +589,31 @@ const folderNameInput = document.getElementById('outputFolderName');
 const btnAugSettings = document.getElementById('btn-aug-settings');
 const augSummaryText = document.getElementById('aug-summary-text');
 const augModal = document.getElementById('aug-modal');
+const preControlsCol = document.getElementById('pre-controls-col');
+const preCardsWrap = document.getElementById('pre-cards-wrap');
 const augControlsCol = document.getElementById('aug-controls-col');
+const btnExpTabPre = document.getElementById('btn-exp-tab-pre');
+const btnExpTabAug = document.getElementById('btn-exp-tab-aug');
+
+const inpPreEnabled = document.getElementById('pre-enabled');
+const inpPreScEnabled = document.getElementById('pre-sc-enabled');
+const inpPreScXMin = document.getElementById('pre-sc-xmin');
+const inpPreScXMax = document.getElementById('pre-sc-xmax');
+const inpPreScYMin = document.getElementById('pre-sc-ymin');
+const inpPreScYMax = document.getElementById('pre-sc-ymax');
+const valPreSc = document.getElementById('val-pre-sc');
+
+const preTileCard = document.getElementById('pre-tile-card');
+const inpPreTileEnabled = document.getElementById('pre-tile-enabled');
+const inpPreTileRows = document.getElementById('pre-tile-rows');
+const inpPreTileCols = document.getElementById('pre-tile-cols');
+const inpPreTileOverlap = document.getElementById('pre-tile-overlap');
+const inpPreTileEmpty = document.getElementById('pre-tile-empty');
+
+const inpPreIsoEnabled = document.getElementById('pre-iso-enabled');
+const inpPreIsoPad = document.getElementById('pre-iso-pad');
+const inpPreIsoSquare = document.getElementById('pre-iso-square');
+const preIsoNotice = document.getElementById('pre-iso-notice');
 
 const inpAugEnabled = document.getElementById('aug-enabled');
 const inpAugOutputs = document.getElementById('aug-outputs');
@@ -616,6 +640,7 @@ const valAugExp = document.getElementById('val-aug-exposure');
 const valAugBri = document.getElementById('val-aug-brightness');
 const valAugHue = document.getElementById('val-aug-hue');
 
+const btnPreGridPreview = document.getElementById('btn-pre-grid-preview');
 const btnAugPreview = document.getElementById('btn-aug-preview');
 const augPreviewImg = document.getElementById('aug-preview-img');
 const augPreviewEmpty = document.getElementById('aug-preview-empty');
@@ -628,6 +653,26 @@ const AUG_STORAGE_KEY = 'hexss_labeler_export_aug_v1';
 function getDefaultExportSettings() {
     return {
         validRatio: 0.2,
+        preprocessing: {
+            enabled: false,
+            static_crop: {
+                enabled: false,
+                horizontal_range: [0, 100],
+                vertical_range: [0, 100],
+            },
+            tile: {
+                enabled: false,
+                rows: 2,
+                cols: 2,
+                overlap_percent: 15,
+                keep_empty_ratio: 0,
+            },
+            isolate_objects: {
+                enabled: false,
+                padding_percent: 10,
+                square_crop: false,
+            }
+        },
         augmentation: {
             enabled: false,
             outputs_per_example: 2,
@@ -653,6 +698,13 @@ function loadExportSettingsFromStorage() {
         const parsed = JSON.parse(raw);
         return {
             validRatio: typeof parsed.validRatio === 'number' ? parsed.validRatio : 0.2,
+            preprocessing: {
+                ...fallback.preprocessing,
+                ...(parsed.preprocessing || {}),
+                static_crop: {...fallback.preprocessing.static_crop, ...(parsed.preprocessing?.static_crop || {})},
+                tile: {...fallback.preprocessing.tile, ...(parsed.preprocessing?.tile || {})},
+                isolate_objects: {...fallback.preprocessing.isolate_objects, ...(parsed.preprocessing?.isolate_objects || {})},
+            },
             augmentation: {
                 ...fallback.augmentation,
                 ...(parsed.augmentation || {}),
@@ -685,23 +737,83 @@ function countActiveAugTransforms(aug) {
     return n;
 }
 
+function summarizePreprocessShort(pre) {
+    if (!pre || !pre.enabled) return '';
+    const tags = [];
+    const sc = pre.static_crop;
+    if (sc?.enabled) {
+        const hr = sc.horizontal_range || [0, 100];
+        const vr = sc.vertical_range || [0, 100];
+        if (!(hr[0] <= 0 && hr[1] >= 100 && vr[0] <= 0 && vr[1] >= 100)) {
+            tags.push('Crop');
+        }
+    }
+    if (pre.isolate_objects?.enabled) {
+        tags.push('Isolate(Cls)');
+    } else if (pre.tile?.enabled && ((pre.tile.rows || 1) > 1 || (pre.tile.cols || 1) > 1)) {
+        tags.push(`Tile ${pre.tile.rows}x${pre.tile.cols}`);
+    }
+    return tags.join('+');
+}
+
 function updateAugTriggerBadge() {
     if (!btnAugSettings || !augSummaryText) return;
+    const pre = exportSettings.preprocessing;
     const aug = exportSettings.augmentation;
+    const preLabel = summarizePreprocessShort(pre);
     const activeCount = countActiveAugTransforms(aug);
-    if (aug.enabled && activeCount > 0 && aug.outputs_per_example > 0) {
-        btnAugSettings.classList.add('aug-on');
-        augSummaryText.textContent = `Augment: +${aug.outputs_per_example}x (${activeCount} active)`;
-    } else {
-        btnAugSettings.classList.remove('aug-on');
-        augSummaryText.textContent = `Augment: OFF (Val ${Math.round(exportSettings.validRatio * 100)}%)`;
+    const augOn = Boolean(aug?.enabled && activeCount > 0 && aug.outputs_per_example > 0);
+
+    btnAugSettings.classList.toggle('pre-on', Boolean(preLabel));
+    btnAugSettings.classList.toggle('aug-on', augOn);
+
+    const prePart = preLabel ? `Pre: ${preLabel}` : 'Pre: OFF';
+    const augPart = augOn ? `Aug: +${aug.outputs_per_example}x` : `Val ${Math.round(exportSettings.validRatio * 100)}%`;
+    augSummaryText.textContent = `${prePart} | ${augPart}`;
+}
+
+function clampRangePair(aRaw, bRaw) {
+    let a = Math.max(0, Math.min(100, parseFloat(aRaw) || 0));
+    let b = Math.max(0, Math.min(100, parseFloat(bRaw) || 100));
+    let lo = Math.min(a, b);
+    let hi = Math.max(a, b);
+    if (hi - lo < 5) {
+        if (lo + 5 <= 100) hi = lo + 5;
+        else {
+            hi = 100;
+            lo = 95;
+        }
     }
+    return [Math.round(lo), Math.round(hi)];
 }
 
 function readAugFormState() {
     const validPct = Math.max(0, Math.min(80, parseFloat(inpAugValidPct?.value || '20') || 0));
+    const hr = clampRangePair(inpPreScXMin?.value ?? 0, inpPreScXMax?.value ?? 100);
+    const vr = clampRangePair(inpPreScYMin?.value ?? 0, inpPreScYMax?.value ?? 100);
+    const isoOn = Boolean(inpPreIsoEnabled?.checked);
     return {
         validRatio: validPct / 100.0,
+        preprocessing: {
+            enabled: Boolean(inpPreEnabled?.checked),
+            static_crop: {
+                enabled: Boolean(inpPreScEnabled?.checked),
+                horizontal_range: hr,
+                vertical_range: vr,
+            },
+            tile: {
+                enabled: isoOn ? false : Boolean(inpPreTileEnabled?.checked),
+                rows: Math.max(1, Math.min(8, parseInt(inpPreTileRows?.value || '2', 10) || 2)),
+                cols: Math.max(1, Math.min(8, parseInt(inpPreTileCols?.value || '2', 10) || 2)),
+                overlap_percent: Math.max(0, Math.min(50, parseFloat(inpPreTileOverlap?.value || '15') || 0)),
+                keep_empty_ratio: Math.max(0, Math.min(100, parseFloat(inpPreTileEmpty?.value || '0') || 0)) / 100.0,
+            },
+            isolate_objects: {
+                enabled: isoOn,
+                padding_percent: Math.max(0, Math.min(100, parseFloat(inpPreIsoPad?.value || '10') || 0)),
+                square_crop: Boolean(inpPreIsoSquare?.checked),
+            },
+        },
         augmentation: {
             enabled: Boolean(inpAugEnabled?.checked),
             outputs_per_example: Math.max(1, Math.min(20, parseInt(inpAugOutputs?.value || '2', 10) || 2)),
@@ -741,7 +853,28 @@ function readAugFormState() {
 
 function populateAugForm(settingsObj) {
     const s = settingsObj || exportSettings;
-    const aug = s.augmentation;
+    const pre = s.preprocessing || getDefaultExportSettings().preprocessing;
+    const aug = s.augmentation || getDefaultExportSettings().augmentation;
+
+    if (inpPreEnabled) inpPreEnabled.checked = Boolean(pre.enabled);
+    if (inpPreScEnabled) inpPreScEnabled.checked = Boolean(pre.static_crop?.enabled);
+    const hr = pre.static_crop?.horizontal_range || [0, 100];
+    const vr = pre.static_crop?.vertical_range || [0, 100];
+    if (inpPreScXMin) inpPreScXMin.value = hr[0] ?? 0;
+    if (inpPreScXMax) inpPreScXMax.value = hr[1] ?? 100;
+    if (inpPreScYMin) inpPreScYMin.value = vr[0] ?? 0;
+    if (inpPreScYMax) inpPreScYMax.value = vr[1] ?? 100;
+
+    if (inpPreTileEnabled) inpPreTileEnabled.checked = Boolean(pre.tile?.enabled);
+    if (inpPreTileRows) inpPreTileRows.value = pre.tile?.rows ?? 2;
+    if (inpPreTileCols) inpPreTileCols.value = pre.tile?.cols ?? 2;
+    if (inpPreTileOverlap) inpPreTileOverlap.value = pre.tile?.overlap_percent ?? 15;
+    if (inpPreTileEmpty) inpPreTileEmpty.value = Math.round((pre.tile?.keep_empty_ratio ?? 0) * 100);
+
+    if (inpPreIsoEnabled) inpPreIsoEnabled.checked = Boolean(pre.isolate_objects?.enabled);
+    if (inpPreIsoPad) inpPreIsoPad.value = pre.isolate_objects?.padding_percent ?? 10;
+    if (inpPreIsoSquare) inpPreIsoSquare.checked = Boolean(pre.isolate_objects?.square_crop);
+
     if (inpAugEnabled) inpAugEnabled.checked = Boolean(aug.enabled);
     if (inpAugOutputs) inpAugOutputs.value = aug.outputs_per_example ?? 2;
     if (inpAugValidPct) inpAugValidPct.value = Math.round((s.validRatio ?? 0.2) * 100);
@@ -765,7 +898,33 @@ function populateAugForm(settingsObj) {
     refreshAugFormLabels();
 }
 
+function switchExportModalTab(tab) {
+    const isPre = tab === 'pre';
+    if (btnExpTabPre) btnExpTabPre.classList.toggle('active-tab', isPre);
+    if (btnExpTabAug) btnExpTabAug.classList.toggle('active-tab', !isPre);
+    if (preControlsCol) preControlsCol.style.display = isPre ? 'flex' : 'none';
+    if (augControlsCol) augControlsCol.style.display = isPre ? 'none' : 'flex';
+}
+
 function refreshAugFormLabels() {
+    if (valPreSc && inpPreScXMin && inpPreScXMax && inpPreScYMin && inpPreScYMax) {
+        valPreSc.textContent = `H: ${inpPreScXMin.value}–${inpPreScXMax.value}% | V: ${inpPreScYMin.value}–${inpPreScYMax.value}%`;
+    }
+    const isoOn = Boolean(inpPreIsoEnabled?.checked);
+    if (isoOn && inpPreTileEnabled?.checked) {
+        inpPreTileEnabled.checked = false;
+    }
+    if (preTileCard) {
+        preTileCard.classList.toggle('disabled-look', isoOn);
+        preTileCard.style.opacity = isoOn ? '0.45' : '';
+    }
+    if (inpPreTileEnabled) inpPreTileEnabled.disabled = isoOn;
+    if (preIsoNotice) preIsoNotice.style.display = isoOn ? 'block' : 'none';
+    if (btnPreGridPreview) btnPreGridPreview.style.display = isoOn ? 'none' : 'inline-flex';
+    if (preCardsWrap && inpPreEnabled) {
+        preCardsWrap.classList.toggle('disabled-look', !inpPreEnabled.checked);
+    }
+
     if (valAugRotation && inpRotationDeg) valAugRotation.textContent = `±${inpRotationDeg.value}°`;
     if (valAugShear && inpShearH && inpShearV) {
         valAugShear.textContent = `H: ±${inpShearH.value}° | V: ±${inpShearV.value}°`;
@@ -784,12 +943,60 @@ function refreshAugFormLabels() {
     }
 }
 
+if (btnExpTabPre) btnExpTabPre.addEventListener('click', () => switchExportModalTab('pre'));
+if (btnExpTabAug) btnExpTabAug.addEventListener('click', () => switchExportModalTab('aug'));
+
 [
+    inpPreEnabled, inpPreScEnabled, inpPreScXMin, inpPreScXMax, inpPreScYMin, inpPreScYMax,
+    inpPreTileEnabled, inpPreTileRows, inpPreTileCols, inpPreTileOverlap, inpPreTileEmpty,
+    inpPreIsoEnabled, inpPreIsoPad, inpPreIsoSquare,
     inpAugEnabled, inpRotationDeg, inpShearH, inpShearV,
     inpSatPct, inpExpPct, inpBriPct, inpBrighten, inpDarken, inpHueDeg
 ].forEach(el => {
     if (el) el.addEventListener('input', refreshAugFormLabels);
     if (el) el.addEventListener('change', refreshAugFormLabels);
+});
+
+// Auto-enable Preprocessing master toggle when user turns on or edits any preprocessing card
+[
+    inpPreScEnabled, inpPreTileEnabled, inpPreIsoEnabled
+].forEach(el => {
+    if (!el) return;
+    el.addEventListener('change', () => {
+        if (el.checked && inpPreEnabled && !inpPreEnabled.checked) {
+            inpPreEnabled.checked = true;
+        }
+        refreshAugFormLabels();
+    });
+});
+
+document.querySelectorAll('.preset-chip[data-sc-preset]').forEach(chip => {
+    chip.addEventListener('click', () => {
+        const parts = (chip.getAttribute('data-sc-preset') || '0,100,0,100').split(',').map(Number);
+        if (parts.length === 4) {
+            if (inpPreScXMin) inpPreScXMin.value = parts[0];
+            if (inpPreScXMax) inpPreScXMax.value = parts[1];
+            if (inpPreScYMin) inpPreScYMin.value = parts[2];
+            if (inpPreScYMax) inpPreScYMax.value = parts[3];
+            const isFull = parts[0] === 0 && parts[1] === 100 && parts[2] === 0 && parts[3] === 100;
+            if (inpPreScEnabled) inpPreScEnabled.checked = !isFull;
+            if (!isFull && inpPreEnabled) inpPreEnabled.checked = true;
+            refreshAugFormLabels();
+        }
+    });
+});
+
+document.querySelectorAll('.preset-chip[data-tile-preset]').forEach(chip => {
+    chip.addEventListener('click', () => {
+        const parts = (chip.getAttribute('data-tile-preset') || '2,2').split(',').map(Number);
+        if (parts.length === 2 && !inpPreIsoEnabled?.checked) {
+            if (inpPreTileRows) inpPreTileRows.value = parts[0];
+            if (inpPreTileCols) inpPreTileCols.value = parts[1];
+            if (inpPreTileEnabled) inpPreTileEnabled.checked = true;
+            if (inpPreEnabled) inpPreEnabled.checked = true;
+            refreshAugFormLabels();
+        }
+    });
 });
 
 // Auto-enable master toggle if user drags any slider or ticks a transform checkbox
@@ -838,46 +1045,75 @@ if (btnAugSave) {
     });
 }
 
-if (btnAugPreview) {
-    btnAugPreview.addEventListener('click', async () => {
-        if (!state.source || state.frameKeys.length === 0) {
-            alert('Please load a media source first to preview.');
-            return;
-        }
-        const draft = readAugFormState();
-        const fk = state.frameKeys[Math.max(0, state.currentIndex)] || state.frameKeys[0];
-        btnAugPreview.disabled = true;
-        if (augPreviewMeta) augPreviewMeta.textContent = 'Generating sample preview...';
-        try {
-            const res = await api.fetchExportPreview({
-                source: state.source,
-                frame_key: fk,
-                augmentation: {...draft.augmentation, enabled: true},
-            });
-            if (res.status === 'success' && res.image) {
-                if (augPreviewImg) {
-                    augPreviewImg.src = res.image;
-                    augPreviewImg.style.display = 'block';
-                }
-                if (augPreviewEmpty) augPreviewEmpty.style.display = 'none';
-                const sp = res.sampled || {};
+async function requestPipelinePreview(mode = 'sample') {
+    if (!state.source || state.frameKeys.length === 0) {
+        alert('Please load a media source first to preview.');
+        return;
+    }
+    const draft = readAugFormState();
+    const fk = state.frameKeys[Math.max(0, state.currentIndex)] || state.frameKeys[0];
+    if (btnAugPreview) btnAugPreview.disabled = true;
+    if (btnPreGridPreview) btnPreGridPreview.disabled = true;
+    if (augPreviewMeta) {
+        augPreviewMeta.textContent = mode === 'overview'
+            ? 'Rendering Static Crop / Tile Grid overlay...'
+            : 'Generating preprocessed + augmented sample...';
+    }
+    try {
+        const res = await api.fetchExportPreview({
+            source: state.source,
+            frame_key: fk,
+            preview_mode: mode,
+            preprocessing: draft.preprocessing,
+            augmentation: draft.augmentation,
+        });
+        if (res.status === 'success' && res.image) {
+            if (augPreviewImg) {
+                augPreviewImg.src = res.image;
+                augPreviewImg.style.display = 'block';
+            }
+            if (augPreviewEmpty) augPreviewEmpty.style.display = 'none';
+            const [ow, oh] = res.orig_size || [0, 0];
+            const [pw, ph] = res.output_size || [0, 0];
+            const sizeInfo = (ow && pw) ? `${ow}x${oh} -> ${pw}x${ph}px` : '';
+            if (mode === 'overview') {
                 if (augPreviewMeta) {
                     augPreviewMeta.textContent =
-                        `Frame: ${res.frame_key} | Boxes: ${res.box_count} | ` +
-                        `Flip(H:${sp.hflip ? 'Y' : 'N'},V:${sp.vflip ? 'Y' : 'N'}) ` +
-                        `Rot90:${sp.rot90_mode} | Rot:${Number(sp.angle_deg || 0).toFixed(1)}° ` +
-                        `Shear(${Number(sp.shear_x_deg || 0).toFixed(1)}°,${Number(sp.shear_y_deg || 0).toFixed(1)}°)`;
+                        `[Grid Overview] Frame: ${res.frame_key} (${ow}x${oh}px) | ` +
+                        `Windows/Tiles: ${res.patch_count || 1} | Annotated Boxes: ${res.box_count}`;
+                }
+            } else if (res.task === 'classify') {
+                if (augPreviewMeta) {
+                    augPreviewMeta.textContent =
+                        `[Isolate -> Classify] Class: "${res.class_label || '-'}" | ` +
+                        `Objects in frame: ${res.patch_count || 0} | Crop Size: ${sizeInfo}`;
                 }
             } else {
-                alert('Preview error: ' + (res.message || 'Unknown error'));
+                const sp = res.sampled || {};
+                const zoomBoost = (ow && pw && pw < ow) ? ` (${(ow / pw).toFixed(1)}x zoom)` : '';
+                if (augPreviewMeta) {
+                    augPreviewMeta.textContent =
+                        `Patch${res.patch_suffix ? ' ' + res.patch_suffix : ''} (${res.patch_count || 1} total): ${sizeInfo}${zoomBoost} | ` +
+                        `Boxes: ${res.box_count} | Rot:${Number(sp.angle_deg || 0).toFixed(1)}°`;
+                }
             }
-        } catch (e) {
-            console.error(e);
-            if (augPreviewMeta) augPreviewMeta.textContent = 'Preview failed: ' + e.message;
-        } finally {
-            btnAugPreview.disabled = false;
+        } else {
+            alert('Preview error: ' + (res.message || 'Unknown error'));
         }
-    });
+    } catch (e) {
+        console.error(e);
+        if (augPreviewMeta) augPreviewMeta.textContent = 'Preview failed: ' + e.message;
+    } finally {
+        if (btnAugPreview) btnAugPreview.disabled = false;
+        if (btnPreGridPreview) btnPreGridPreview.disabled = false;
+    }
+}
+
+if (btnAugPreview) {
+    btnAugPreview.addEventListener('click', () => requestPipelinePreview('sample'));
+}
+if (btnPreGridPreview) {
+    btnPreGridPreview.addEventListener('click', () => requestPipelinePreview('overview'));
 }
 
 updateAugTriggerBadge();
@@ -886,12 +1122,18 @@ let exportEventSource = null;
 
 async function handleExport(isAll) {
     const label = isAll ? 'ALL media sources' : 'CURRENT media source';
+    const pre = exportSettings.preprocessing;
+    const preSummary = summarizePreprocessShort(pre);
+    const taskLabel = pre?.enabled && pre?.isolate_objects?.enabled
+        ? 'YOLO Classification dataset (Isolate Objects)'
+        : 'YOLO Detection dataset';
+    const preNote = preSummary ? `\nPreprocessing: ${preSummary}` : '\nPreprocessing: OFF';
     const aug = exportSettings.augmentation;
     const activeCount = countActiveAugTransforms(aug);
     const augNote = (aug.enabled && activeCount > 0)
-        ? `\nAugmentation: ON (+${aug.outputs_per_example}x per train frame, ${activeCount} transform groups)`
+        ? `\nAugmentation: ON (+${aug.outputs_per_example}x per train patch, ${activeCount} transform groups)`
         : '\nAugmentation: OFF';
-    if (!confirm(`Start converting ${label} to YOLO dataset?${augNote}`)) return;
+    if (!confirm(`Start converting ${label} to ${taskLabel}?${preNote}${augNote}`)) return;
 
     const folderName = folderNameInput.value.trim() || 'export_result';
 
@@ -1144,8 +1386,9 @@ function populateDatasetSelector(datasets, preferredFolder) {
         seen.add(ds.name);
         const opt = document.createElement('option');
         opt.value = ds.name;
+        const taskTag = ds.task === 'classify' ? '[CLS] ' : '';
         opt.textContent = ds.ready
-            ? `${ds.name} (${ds.total_images} imgs, ${ds.nc} classes)`
+            ? `${taskTag}${ds.name} (${ds.total_images} imgs, ${ds.nc} classes)`
             : `${ds.name} (not exported yet)`;
         inpDatasetSelect.appendChild(opt);
     });
@@ -1174,8 +1417,11 @@ function renderDatasetInspectorCard() {
         const augText = found.augmented_frames > 0
             ? ` (${found.base_frames} base + ${found.augmented_frames} aug)`
             : '';
+        const taskBadge = found.task === 'classify'
+            ? `<span style="background:#3b234a; color:#e0b0ff; padding:1px 6px; border-radius:3px; font-size:0.68rem; margin-right:5px;">CLASSIFY</span>`
+            : `<span style="background:#1f4738; color:#7ef0c4; padding:1px 6px; border-radius:3px; font-size:0.68rem; margin-right:5px;">DETECT</span>`;
         cfgDatasetCard.innerHTML =
-            `<div><strong style="color:#7ef0c4;">Ready:</strong> <b>${found.total_images}</b> total images${augText} — ` +
+            `<div>${taskBadge}<strong style="color:#7ef0c4;">Ready:</strong> <b>${found.total_images}</b> total images${augText} — ` +
             `Train: <b>${found.train_images}</b> | Valid: <b>${found.valid_images}</b></div>` +
             `<div style="color:#aaa; margin-top:2px;">Classes (${found.nc}): <span style="color:#fff;">${clsPreview}</span></div>`;
     } else {
@@ -1206,10 +1452,15 @@ function readTrainingFormPayload() {
 function updateCliPreview() {
     if (!cfgCliPreview) return;
     const p = readTrainingFormPayload();
+    const foundDs = cachedExportDatasets.find(d => d.name === p.folder_name);
+    const isCls = foundDs?.task === 'classify';
+    const previewModel = (isCls && STANDARD_MODEL_LABELS[p.model])
+        ? p.model.replace(/\.pt$/i, '-cls.pt')
+        : p.model;
     const parts = [
-        'yolo detect train',
-        `model=${p.model}`,
-        'data=temp_data.yaml',
+        isCls ? 'yolo classify train' : 'yolo detect train',
+        `model=${previewModel}`,
+        isCls ? `data=${p.folder_name}/datasets` : 'data=temp_data.yaml',
         `epochs=${p.epochs}`,
         `imgsz=${p.imgsz}`,
         `batch=${p.batch}`,

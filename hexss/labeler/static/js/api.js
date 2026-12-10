@@ -88,6 +88,7 @@ export async function fetchExportStart(isAll = false, folderName = 'export_resul
             all: isAll,
             source: source,
             valid_ratio: options.validRatio ?? 0.2,
+            preprocessing: options.preprocessing ?? null,
             augmentation: options.augmentation ?? null
         })
     });

@@ -4,6 +4,7 @@ from typing import Iterable, Optional
 
 import hexss
 from hexss.labeler.augmentation import DEFAULT_AUG_CONFIG
+from hexss.labeler.preprocessing import DEFAULT_PREPROCESS_CONFIG
 
 ipv4 = '0.0.0.0'
 port = 2003
@@ -55,6 +56,7 @@ def build_runtime_data_store(
                 'input_path': '',
                 'valid_ratio': 0.2,
                 'workers': 4,
+                'preprocessing': copy.deepcopy(DEFAULT_PREPROCESS_CONFIG),
                 'augmentation': copy.deepcopy(DEFAULT_AUG_CONFIG),
             },
             'result': {

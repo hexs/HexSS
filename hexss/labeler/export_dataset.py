@@ -19,6 +19,13 @@ from hexss.labeler.augmentation import (
     has_any_active_transform,
     sanitize_aug_config,
 )
+from hexss.labeler.preprocessing import (
+    DEFAULT_PREPROCESS_CONFIG,
+    generate_detection_patches,
+    get_export_task_type,
+    isolate_objects_from_frame,
+    sanitize_preprocess_config,
+)
 from hexss.labeler.media_dataset import MediaDataset, get_media_list
 from hexss.json import json_update
 
@@ -72,6 +79,16 @@ def _write_sample(img_dir: Path, lbl_dir: Path, stem: str, img: np.ndarray, box_
     return True
 
 
+def _write_classify_sample(class_dir: Path, stem: str, img: np.ndarray) -> bool:
+    """Encode isolated object image to PNG inside its class folder."""
+    class_dir.mkdir(parents=True, exist_ok=True)
+    ok, buf = cv2.imencode('.png', img)
+    if not ok:
+        return False
+    (class_dir / f"{stem}.png").write_bytes(buf.tobytes())
+    return True
+
+
 def convert_to_detection_datasets(
     input_paths: Sequence[Path | str],
     output_path: Path | str,
@@ -80,15 +97,20 @@ def convert_to_detection_datasets(
     progress_data: Optional[dict] = None,
     on_progress: Optional[Callable[[int, int], None]] = None,
     augmentation: Optional[Dict[str, Any]] = None,
+    preprocessing: Optional[Dict[str, Any]] = None,
     clean_existing: bool = True,
 ) -> None:
     """
-    Export one or more MediaDataset sources into a YOLO detection dataset directory.
-    - `valid` subset receives ONLY original unaugmented frames (prevents data leakage).
-    - `train` subset receives original frames + optional augmented variants (`_aug1`, `_aug2`, ...).
+    Export one or more MediaDataset sources into a YOLO Detection or Classification dataset directory.
+    Pipeline order:
+    1. Frame-level Train/Valid split (prevents tile/crop data leakage).
+    2. Image Preprocessing (Static Crop / Tile / Isolate Objects) applied to both Train & Valid.
+    3. Augmentation applied ONLY to Train samples.
     """
     output_path = Path(output_path)
     valid_ratio = max(0.0, min(0.95, float(valid_ratio)))
+    pre_cfg = sanitize_preprocess_config(preprocessing)
+    task_type = get_export_task_type(pre_cfg)
     aug_cfg = sanitize_aug_config(augmentation)
     do_augment = has_any_active_transform(aug_cfg)
 
@@ -143,9 +165,13 @@ def convert_to_detection_datasets(
     if clean_existing and datasets_root.exists():
         shutil.rmtree(datasets_root, ignore_errors=True)
 
-    for sub in ('train', 'valid'):
-        (datasets_root / sub / 'images').mkdir(parents=True, exist_ok=True)
-        (datasets_root / sub / 'labels').mkdir(parents=True, exist_ok=True)
+    if task_type == 'classify':
+        for sub in ('train', 'valid'):
+            (datasets_root / sub).mkdir(parents=True, exist_ok=True)
+    else:
+        for sub in ('train', 'valid'):
+            (datasets_root / sub / 'images').mkdir(parents=True, exist_ok=True)
+            (datasets_root / sub / 'labels').mkdir(parents=True, exist_ok=True)
 
     # Deterministic-count shuffled split across all annotated frames
     all_frame_refs = [
@@ -187,45 +213,96 @@ def convert_to_detection_datasets(
                     frame_data = ds.get_annotation(frame_key)
                     boxes = frame_data.get('boxes', {})
                     if boxes:
-                        box_items: List[BoxItem] = []
+                        raw_label_boxes: List[BoxItem] = []
                         for _, box_info in boxes.items():
                             label = box_info.get('detection', {}).get('label')
                             xywhn = box_info.get('xywhn')
                             if label and xywhn and len(xywhn) == 4:
-                                with names_lock:
-                                    if label not in global_names:
-                                        global_names.append(label)
-                                    cls_idx = global_names.index(label)
-                                box_items.append((cls_idx, [float(v) for v in xywhn]))
+                                raw_label_boxes.append((str(label), [float(v) for v in xywhn]))
 
-                        if box_items:
+                        if raw_label_boxes:
                             img = ds.read_frame(frame_key)
                             if img is not None:
                                 subset = 'valid' if (src_idx, frame_key) in valid_set else 'train'
                                 fname = _build_export_stem(prefix, frame_key, is_dir, duplicate_stems)
 
-                                img_dir = datasets_root / subset / 'images'
-                                lbl_dir = datasets_root / subset / 'labels'
-
-                                if _write_sample(img_dir, lbl_dir, fname, img, box_items):
+                                if task_type == 'classify':
+                                    iso_samples = isolate_objects_from_frame(img, raw_label_boxes, pre_cfg)
+                                    added_base = 0
                                     added_aug = 0
-                                    if subset == 'train' and do_augment:
-                                        variants = generate_augmented_samples(
-                                            img,
-                                            box_items,
-                                            aug_cfg,
-                                            rng=local_rng,
-                                        )
-                                        for aug_idx, (aug_img, aug_boxes) in enumerate(variants, start=1):
-                                            if is_stopped():
-                                                break
-                                            aug_stem = f"{fname}_aug{aug_idx}"
-                                            if _write_sample(img_dir, lbl_dir, aug_stem, aug_img, aug_boxes):
-                                                added_aug += 1
+                                    for iso in iso_samples:
+                                        if is_stopped():
+                                            break
+                                        cls_str = str(iso.label)
+                                        cls_folder = _sanitize_stem_token(cls_str)
+                                        with names_lock:
+                                            if cls_folder not in global_names:
+                                                global_names.append(cls_folder)
+                                        cls_dir = datasets_root / subset / cls_folder
+                                        iso_stem = f"{fname}{iso.suffix}"
+                                        if _write_classify_sample(cls_dir, iso_stem, iso.image):
+                                            added_base += 1
+                                            if subset == 'train' and do_augment:
+                                                dummy_boxes: List[BoxItem] = [(0, [0.5, 0.5, 1.0, 1.0])]
+                                                variants = generate_augmented_samples(
+                                                    iso.image,
+                                                    dummy_boxes,
+                                                    aug_cfg,
+                                                    rng=local_rng,
+                                                )
+                                                for aug_idx, (aug_img, _) in enumerate(variants, start=1):
+                                                    if is_stopped():
+                                                        break
+                                                    if _write_classify_sample(cls_dir, f"{iso_stem}_aug{aug_idx}", aug_img):
+                                                        added_aug += 1
+                                    if added_base > 0:
+                                        with cnt_lock:
+                                            exported_base_frames += added_base
+                                            exported_aug_frames += added_aug
+                                else:
+                                    box_items: List[BoxItem] = []
+                                    for label, coords in raw_label_boxes:
+                                        with names_lock:
+                                            if label not in global_names:
+                                                global_names.append(label)
+                                            cls_idx = global_names.index(label)
+                                        box_items.append((cls_idx, coords))
 
-                                    with cnt_lock:
-                                        exported_base_frames += 1
-                                        exported_aug_frames += added_aug
+                                    patches = generate_detection_patches(
+                                        img,
+                                        box_items,
+                                        pre_cfg,
+                                        rng=local_rng,
+                                    )
+                                    img_dir = datasets_root / subset / 'images'
+                                    lbl_dir = datasets_root / subset / 'labels'
+                                    added_base = 0
+                                    added_aug = 0
+
+                                    for patch in patches:
+                                        if is_stopped():
+                                            break
+                                        patch_stem = f"{fname}{patch.suffix}"
+                                        if _write_sample(img_dir, lbl_dir, patch_stem, patch.image, patch.boxes):
+                                            added_base += 1
+                                            if subset == 'train' and do_augment and patch.boxes:
+                                                variants = generate_augmented_samples(
+                                                    patch.image,
+                                                    patch.boxes,
+                                                    aug_cfg,
+                                                    rng=local_rng,
+                                                )
+                                                for aug_idx, (aug_img, aug_boxes) in enumerate(variants, start=1):
+                                                    if is_stopped():
+                                                        break
+                                                    aug_stem = f"{patch_stem}_aug{aug_idx}"
+                                                    if _write_sample(img_dir, lbl_dir, aug_stem, aug_img, aug_boxes):
+                                                        added_aug += 1
+
+                                    if added_base > 0:
+                                        with cnt_lock:
+                                            exported_base_frames += added_base
+                                            exported_aug_frames += added_aug
 
                 except Exception as e:
                     print(f"Frame error {frame_key}: {e}")
@@ -258,37 +335,55 @@ def convert_to_detection_datasets(
         update_status("No annotated boxes found to export.", 0, "error")
         return
 
-    # Guarantee at least 1 unaugmented validation image when valid_ratio > 0
-    val_img_dir = datasets_root / 'valid' / 'images'
-    train_img_dir = datasets_root / 'train' / 'images'
-    if valid_ratio > 0 and not any(val_img_dir.iterdir()):
-        base_candidates = [p for p in sorted(train_img_dir.glob('*.png')) if '_aug' not in p.stem]
-        if base_candidates:
-            pick = base_candidates[0]
-            lbl_src = datasets_root / 'train' / 'labels' / f"{pick.stem}.txt"
-            shutil.copy2(pick, val_img_dir / pick.name)
-            if lbl_src.exists():
-                shutil.copy2(lbl_src, datasets_root / 'valid' / 'labels' / lbl_src.name)
+    # Guarantee validation consistency when valid_ratio > 0
+    if task_type == 'classify':
+        train_cls_root = datasets_root / 'train'
+        val_cls_root = datasets_root / 'valid'
+        if valid_ratio > 0:
+            for cls_name in global_names:
+                t_cdir = train_cls_root / cls_name
+                v_cdir = val_cls_root / cls_name
+                t_cdir.mkdir(parents=True, exist_ok=True)
+                v_cdir.mkdir(parents=True, exist_ok=True)
+                if not any(v_cdir.glob('*.png')):
+                    cands = [p for p in sorted(t_cdir.glob('*.png')) if '_aug' not in p.stem]
+                    if cands:
+                        shutil.copy2(cands[0], v_cdir / cands[0].name)
+        global_names = sorted(global_names)
+    else:
+        val_img_dir = datasets_root / 'valid' / 'images'
+        train_img_dir = datasets_root / 'train' / 'images'
+        if valid_ratio > 0 and not any(val_img_dir.iterdir()):
+            base_candidates = [p for p in sorted(train_img_dir.glob('*.png')) if '_aug' not in p.stem]
+            if base_candidates:
+                pick = base_candidates[0]
+                lbl_src = datasets_root / 'train' / 'labels' / f"{pick.stem}.txt"
+                shutil.copy2(pick, val_img_dir / pick.name)
+                if lbl_src.exists():
+                    shutil.copy2(lbl_src, datasets_root / 'valid' / 'labels' / lbl_src.name)
 
     update_status("Saving config...", 99)
     output_path.mkdir(parents=True, exist_ok=True)
     json_update(output_path / 'config.json', {
+        "task": task_type,
         "names": global_names,
         "base_frames": exported_base_frames,
         "augmented_frames": exported_aug_frames,
         "total_images": exported_base_frames + exported_aug_frames,
         "valid_ratio": valid_ratio,
+        "preprocessing": pre_cfg,
         "augmentation": aug_cfg,
     })
 
     total_imgs = exported_base_frames + exported_aug_frames
+    mode_tag = " [classify]" if task_type == 'classify' else ""
     if exported_aug_frames > 0:
         summary = (
-            f"Exported {total_imgs} images "
+            f"Exported {total_imgs} images{mode_tag} "
             f"({exported_base_frames} base + {exported_aug_frames} augmented, {len(global_names)} classes)"
         )
     else:
-        summary = f"Exported {exported_base_frames} frames ({len(global_names)} classes)"
+        summary = f"Exported {exported_base_frames} images{mode_tag} ({len(global_names)} classes)"
     update_status(summary, 100, "completed")
 
 
@@ -319,6 +414,7 @@ def export(data):
             workers=params.get('workers', 4),
             progress_data=export_dataset,
             augmentation=params.get('augmentation'),
+            preprocessing=params.get('preprocessing'),
         )
     except Exception as e:
         export_dataset['status'] = 'error'
@@ -377,6 +473,7 @@ if __name__ == '__main__':
                 'input_path': '',
                 'valid_ratio': 0.2,
                 'workers': 8,
+                'preprocessing': dict(DEFAULT_PREPROCESS_CONFIG),
                 'augmentation': dict(DEFAULT_AUG_CONFIG),
             },
             'result': {

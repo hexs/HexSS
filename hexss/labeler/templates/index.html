@@ -115,9 +115,9 @@
         </div>
 
         <div class="btn-row" style="margin-bottom:6px;">
-            <button id="btn-aug-settings" type="button" class="tool-btn aug-trigger-btn" title="Configure Split & Data Augmentation">
+            <button id="btn-aug-settings" type="button" class="tool-btn aug-trigger-btn" title="Configure Preprocessing (Crop / Tile / Isolate) & Augmentation">
                 <i class="fa-solid fa-sliders"></i>
-                <span id="aug-summary-text">Augment: OFF</span>
+                <span id="aug-summary-text">Pre: OFF | Aug: OFF</span>
             </button>
         </div>
 
@@ -701,32 +701,169 @@
 <div id="aug-modal" class="modal-overlay" style="display: none;">
     <div class="modal-content aug-modal-content">
         <div class="modal-header">
-            <span><i class="fa-solid fa-wand-sparkles" style="color:#3498db; margin-right:6px;"></i>Dataset Export & Augmentation</span>
+            <span><i class="fa-solid fa-wand-sparkles" style="color:#3498db; margin-right:6px;"></i>Dataset Export: Preprocessing &amp; Augmentation</span>
             <button type="button" onclick="closeAugModal()"
                     style="background:none; border:none; color:white; cursor:pointer; font-size:1.2rem;">&times;
             </button>
         </div>
 
         <div class="aug-top-bar">
-            <label class="aug-master-toggle">
-                <input type="checkbox" id="aug-enabled">
-                <span>Enable Augmentation (Train Set Only)</span>
-            </label>
+            <div class="aug-pipeline-tabs">
+                <button type="button" id="btn-exp-tab-pre" class="tl-btn active-tab">
+                    <i class="fa-solid fa-crop-simple" style="color:#f39c12;"></i> 1. Preprocess
+                </button>
+                <button type="button" id="btn-exp-tab-aug" class="tl-btn">
+                    <i class="fa-solid fa-wand-magic-sparkles" style="color:#2ecc71;"></i> 2. Augment
+                </button>
+            </div>
 
             <div class="aug-top-inputs">
                 <div class="aug-inline-field">
-                    <label for="aug-outputs">Outputs / Train Image</label>
-                    <input type="number" id="aug-outputs" min="1" max="20" step="1" value="2" title="Extra augmented variants generated per training frame">
+                    <label for="aug-outputs">Aug Outputs / Patch</label>
+                    <input type="number" id="aug-outputs" min="1" max="20" step="1" value="2" title="Extra augmented variants generated per training patch">
                 </div>
                 <div class="aug-inline-field">
                     <label for="aug-valid-pct">Valid Split (%)</label>
-                    <input type="number" id="aug-valid-pct" min="0" max="80" step="5" value="20" title="Validation split percentage (unaugmented)">
+                    <input type="number" id="aug-valid-pct" min="0" max="80" step="5" value="20" title="Validation split percentage at source-frame level">
                 </div>
             </div>
         </div>
 
         <div class="aug-modal-body">
-            <div class="aug-controls-col" id="aug-controls-col">
+            <div class="aug-left-pane">
+                <!-- STEP 1: PREPROCESSING CONTROLS -->
+                <div class="aug-controls-col" id="pre-controls-col">
+                    <div class="pipe-step-banner pre">
+                        <label class="aug-master-toggle">
+                            <input type="checkbox" id="pre-enabled">
+                            <span>Enable Preprocessing (Applied to Train &amp; Valid)</span>
+                        </label>
+                        <span class="pipe-step-hint">Runs BEFORE Augmentation to boost small object resolution</span>
+                    </div>
+
+                    <div id="pre-cards-wrap" class="pipe-cards-wrap">
+                        <!-- P1. Static Crop -->
+                        <div class="aug-card pre-card">
+                            <div class="aug-card-head">
+                                <label class="pre-card-toggle">
+                                    <input type="checkbox" id="pre-sc-enabled">
+                                    <span class="aug-title">Static Crop</span>
+                                </label>
+                                <span class="aug-val" id="val-pre-sc">H: 0–100% | V: 0–100%</span>
+                            </div>
+                            <div class="aug-desc">Crop every image to a fixed region of interest (e.g. cut empty black borders or focus on bottom third).</div>
+
+                            <div class="pre-presets-row">
+                                <span style="font-size:0.7rem; color:#888;">Presets:</span>
+                                <button type="button" class="preset-chip" data-sc-preset="0,100,0,100">Full</button>
+                                <button type="button" class="preset-chip" data-sc-preset="20,80,10,90">Center ROI</button>
+                                <button type="button" class="preset-chip" data-sc-preset="25,75,25,75">Center 50%</button>
+                                <button type="button" class="preset-chip" data-sc-preset="0,100,66,100">Bottom Third</button>
+                                <button type="button" class="preset-chip" data-sc-preset="0,100,33,67">Middle Band</button>
+                            </div>
+
+                            <div class="pre-range-grid">
+                                <div>
+                                    <div class="aug-sub-label">Horizontal Range (X% Min – Max)</div>
+                                    <div class="pre-dual-num">
+                                        <input type="number" id="pre-sc-xmin" min="0" max="95" step="1" value="0">
+                                        <span>to</span>
+                                        <input type="number" id="pre-sc-xmax" min="5" max="100" step="1" value="100">
+                                        <span>%</span>
+                                    </div>
+                                </div>
+                                <div>
+                                    <div class="aug-sub-label">Vertical Range (Y% Min – Max)</div>
+                                    <div class="pre-dual-num">
+                                        <input type="number" id="pre-sc-ymin" min="0" max="95" step="1" value="0">
+                                        <span>to</span>
+                                        <input type="number" id="pre-sc-ymax" min="5" max="100" step="1" value="100">
+                                        <span>%</span>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- P2. Tile (Small Object Slicing) -->
+                        <div class="aug-card pre-card" id="pre-tile-card">
+                            <div class="aug-card-head">
+                                <label class="pre-card-toggle">
+                                    <input type="checkbox" id="pre-tile-enabled">
+                                    <span class="aug-title">Tile (Grid Slicing)</span>
+                                </label>
+                                <span class="aug-badge-exact" style="background:#3e2f16; color:#ffd57e;">Best for Small Objects</span>
+                            </div>
+                            <div class="aug-desc">Split high-res frames into overlapping tiles so tiny targets stay sharp and large when resized to YOLO imgsz.</div>
+
+                            <div class="pre-presets-row">
+                                <span style="font-size:0.7rem; color:#888;">Grid:</span>
+                                <button type="button" class="preset-chip" data-tile-preset="2,2">2&times;2</button>
+                                <button type="button" class="preset-chip" data-tile-preset="3,3">3&times;3</button>
+                                <button type="button" class="preset-chip" data-tile-preset="4,4">4&times;4</button>
+                                <button type="button" class="preset-chip" data-tile-preset="2,3">2&times;3 (Wide)</button>
+                            </div>
+
+                            <div class="pre-tile-grid">
+                                <div class="form-group" style="margin-bottom:0;">
+                                    <label for="pre-tile-rows">Rows (Vertical)</label>
+                                    <input type="number" id="pre-tile-rows" min="1" max="8" step="1" value="2">
+                                </div>
+                                <div class="form-group" style="margin-bottom:0;">
+                                    <label for="pre-tile-cols">Columns (Horizontal)</label>
+                                    <input type="number" id="pre-tile-cols" min="1" max="8" step="1" value="2">
+                                </div>
+                                <div class="form-group" style="margin-bottom:0;">
+                                    <label for="pre-tile-overlap" title="Overlap prevents objects on tile borders from being cut in half">Overlap (%)</label>
+                                    <input type="number" id="pre-tile-overlap" min="0" max="50" step="5" value="15">
+                                </div>
+                                <div class="form-group" style="margin-bottom:0;">
+                                    <label for="pre-tile-empty" title="Percentage of background-only tiles (0 boxes) to retain">Keep Empty (%)</label>
+                                    <input type="number" id="pre-tile-empty" min="0" max="100" step="5" value="0">
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- P3. Isolate Objects (Detection -> Classification) -->
+                        <div class="aug-card pre-card">
+                            <div class="aug-card-head">
+                                <label class="pre-card-toggle">
+                                    <input type="checkbox" id="pre-iso-enabled">
+                                    <span class="aug-title">Isolate Objects</span>
+                                </label>
+                                <span class="aug-badge-exact" style="background:#3b234a; color:#e0b0ff;">&rarr; Classification</span>
+                            </div>
+                            <div class="aug-desc">Crop and extract every bounding box into its own class image folder (converts Detection dataset into YOLO Classification dataset).</div>
+
+                            <div class="pre-range-grid" style="margin-bottom:6px;">
+                                <div class="form-group" style="margin-bottom:0;">
+                                    <label for="pre-iso-pad">Context Padding (%)</label>
+                                    <input type="number" id="pre-iso-pad" min="0" max="100" step="5" value="10">
+                                </div>
+                                <div class="form-group" style="margin-bottom:0; display:flex; align-items:flex-end; padding-bottom:6px;">
+                                    <label style="display:inline-flex; align-items:center; gap:6px; margin:0; color:#ddd; cursor:pointer; font-size:0.8rem;">
+                                        <input type="checkbox" id="pre-iso-square" style="accent-color:#9b59b6; cursor:pointer;">
+                                        <span>Square Crop (1:1)</span>
+                                    </label>
+                                </div>
+                            </div>
+
+                            <div id="pre-iso-notice" class="pre-iso-notice" style="display:none;">
+                                <i class="fa-solid fa-circle-info"></i>
+                                Exports to <code>datasets/{train,valid}/&lt;class&gt;/*.png</code> and trains with <code>yolo classify train</code> (disables Tile grid).
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- STEP 2: AUGMENTATION CONTROLS -->
+                <div class="aug-controls-col" id="aug-controls-col" style="display:none;">
+                    <div class="pipe-step-banner aug">
+                        <label class="aug-master-toggle">
+                            <input type="checkbox" id="aug-enabled">
+                            <span>Enable Augmentation (Train Set Only)</span>
+                        </label>
+                        <span class="pipe-step-hint">Runs AFTER Preprocessing on training patches only</span>
+                    </div>
 
                 <!-- 1. Flip -->
                 <div class="aug-card">
@@ -850,14 +987,20 @@
                     </div>
                 </div>
 
+                </div>
             </div>
 
             <div class="aug-preview-col">
                 <div class="aug-preview-header">
-                    <span class="panel-label" style="margin:0;">Live Sample Preview</span>
-                    <button type="button" id="btn-aug-preview" class="tl-btn" title="Generate a random sample on current frame">
-                        <i class="fa-solid fa-dice"></i> Sample Preview
-                    </button>
+                    <span class="panel-label" style="margin:0;">Live Pipeline Preview</span>
+                    <div style="display:flex; gap:5px;">
+                        <button type="button" id="btn-pre-grid-preview" class="tl-btn" title="Show Static Crop & Tile Grid boundaries on full frame">
+                            <i class="fa-solid fa-border-all" style="color:#f39c12;"></i> Crop / Grid
+                        </button>
+                        <button type="button" id="btn-aug-preview" class="tl-btn" title="Generate a preprocessed + augmented sample patch">
+                            <i class="fa-solid fa-dice" style="color:#2ecc71;"></i> Sample Patch
+                        </button>
+                    </div>
                 </div>
                 <div class="aug-preview-box">
                     <img id="aug-preview-img" alt="Augmentation Preview" style="display:none;">

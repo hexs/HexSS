@@ -1,3 +1,4 @@
+import re
 import io
 import json
 import tempfile
@@ -733,6 +734,237 @@ max_upload_mb = 2048
         self.assertEqual(body['training']['logs'], ['[12:00:00] Epoch 1/10'])
         self.assertIn('export_dataset', body)
         self.assertIn('predict', body)
+
+    def test_preprocessing_static_crop_tile_and_unproject_math(self):
+        from hexss.labeler import preprocessing as pre
+
+        # Simulate high-res 1920x1080 frame with tiny target [0.613, 0.490, 0.011, 0.025]
+        img = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        orig_box = [0.613, 0.490, 0.011, 0.025]
+        boxes = [('th', orig_box)]
+
+        # 1. Static Crop (Center ROI) + Unproject roundtrip
+        cfg_crop = pre.sanitize_preprocess_config({
+            'enabled': True,
+            'static_crop': {
+                'enabled': True,
+                'horizontal_range': [20, 80],
+                'vertical_range': [10, 90],
+            },
+        })
+        patches_crop = pre.generate_detection_patches(img, boxes, cfg_crop)
+        self.assertEqual(len(patches_crop), 1)
+        p_crop = patches_crop[0]
+        self.assertEqual(p_crop.image.shape, (864, 1152, 3))
+        self.assertGreater(p_crop.boxes[0][1][2], orig_box[2] * 1.5)
+        unproj_crop = pre.unproject_xywhn_from_window(p_crop.boxes[0][1], p_crop.window_px, 1920, 1080)
+        np.testing.assert_allclose(unproj_crop, orig_box, atol=1e-5)
+
+        # 2. Tile 3x3 with 15% overlap + Unproject roundtrip
+        cfg_tile = pre.sanitize_preprocess_config({
+            'enabled': True,
+            'tile': {
+                'enabled': True,
+                'rows': 3,
+                'cols': 3,
+                'overlap_percent': 15.0,
+                'keep_empty_ratio': 0.0,
+            },
+        })
+        patches_tile = pre.generate_detection_patches(img, boxes, cfg_tile)
+        self.assertGreaterEqual(len(patches_tile), 1)
+        self.assertLess(len(patches_tile), 9)
+        for pt in patches_tile:
+            self.assertEqual(len(pt.boxes), 1)
+            self.assertGreater(pt.boxes[0][1][2], orig_box[2] * 2.5)
+            unproj_t = pre.unproject_xywhn_from_window(pt.boxes[0][1], pt.window_px, 1920, 1080)
+            np.testing.assert_allclose(unproj_t, orig_box, atol=1e-5)
+
+    def test_export_with_tile_and_isolate_objects_no_leakage(self):
+        tile_src = self.media_dir / 'hi_res_set'
+        tile_src.mkdir()
+        for i in range(4):
+            _write_test_image(tile_src / f'f_{i}.png', color=(20, 40, 60), size=(240, 180))
+
+        ds = MediaDataset(tile_src)
+        for fk in ds.get_frame_keys():
+            ds.update_box(fk, 'b1', [0.5, 0.5, 0.12, 0.15], detection_label='th')
+            ds.update_box(fk, 'b2', [0.22, 0.28, 0.10, 0.12], detection_label='us')
+        ds.release()
+
+        # A) Export with Static Crop + Tile 2x2 (Detection) — zero source-frame leakage
+        out_tile = self.yolo_dir / 'tile_export'
+        prog_tile = {'status': 'idle', 'result': {'percent': 0, 'message': ''}}
+        convert_to_detection_datasets(
+            [tile_src],
+            out_tile,
+            valid_ratio=0.25,
+            workers=2,
+            progress_data=prog_tile,
+            preprocessing={
+                'enabled': True,
+                'static_crop': {'enabled': True, 'horizontal_range': [10, 90], 'vertical_range': [10, 90]},
+                'tile': {'enabled': True, 'rows': 2, 'cols': 2, 'overlap_percent': 20, 'keep_empty_ratio': 0.0},
+            },
+            augmentation={'enabled': True, 'outputs_per_example': 2, 'flip': {'horizontal': True}},
+        )
+        self.assertEqual(prog_tile['status'], 'completed')
+        tile_meta = json.loads((out_tile / 'config.json').read_text(encoding='utf-8'))
+        self.assertEqual(tile_meta['task'], 'detect')
+        self.assertTrue(tile_meta['preprocessing']['tile']['enabled'])
+
+        val_stems = [p.stem for p in (out_tile / 'datasets' / 'valid' / 'images').glob('*.png')]
+        train_stems = [p.stem for p in (out_tile / 'datasets' / 'train' / 'images').glob('*.png')]
+        self.assertGreater(len(val_stems), 0)
+        self.assertGreater(len(train_stems), 0)
+
+        def base_frame_id(stem: str) -> str:
+            s = re.sub(r'_aug[0-9]+$', '', stem)
+            s = re.sub(r'_r[0-9]+c[0-9]+$', '', s)
+            return re.sub(r'_crop$', '', s)
+
+        val_frames = {base_frame_id(s) for s in val_stems}
+        train_frames = {base_frame_id(s) for s in train_stems}
+        self.assertTrue(val_frames.isdisjoint(train_frames))
+        for s in val_stems:
+            self.assertNotIn('_aug', s)
+
+        # B) Export with Isolate Objects -> YOLO Classification folder layout
+        out_iso = self.yolo_dir / 'iso_export'
+        prog_iso = {'status': 'idle', 'result': {'percent': 0, 'message': ''}}
+        convert_to_detection_datasets(
+            [tile_src],
+            out_iso,
+            valid_ratio=0.25,
+            workers=2,
+            progress_data=prog_iso,
+            preprocessing={
+                'enabled': True,
+                'isolate_objects': {'enabled': True, 'padding_percent': 15, 'square_crop': True},
+            },
+            augmentation={'enabled': True, 'outputs_per_example': 1, 'flip': {'horizontal': True}},
+        )
+        self.assertEqual(prog_iso['status'], 'completed')
+        iso_meta = json.loads((out_iso / 'config.json').read_text(encoding='utf-8'))
+        self.assertEqual(iso_meta['task'], 'classify')
+        self.assertEqual(sorted(iso_meta['names']), ['th', 'us'])
+        self.assertTrue((out_iso / 'datasets' / 'train' / 'th').is_dir())
+        self.assertTrue((out_iso / 'datasets' / 'valid' / 'us').is_dir())
+        self.assertGreater(len(list((out_iso / 'datasets' / 'train' / 'th').glob('*.png'))), 0)
+
+        # Preview API in both overview & classify modes
+        runtime = build_runtime_data_store(media_dir=self.media_dir, yolo_dir=self.yolo_dir)
+        app.config['data'] = runtime
+        client = app.test_client()
+
+        res_ov = client.post('/api/detect/export_dataset/preview', json={
+            'source': 'hi_res_set',
+            'frame_key': 'f_0.png',
+            'preview_mode': 'overview',
+            'preprocessing': {'enabled': True, 'tile': {'enabled': True, 'rows': 2, 'cols': 2}},
+        })
+        self.assertEqual(res_ov.status_code, 200)
+        self.assertEqual(res_ov.get_json()['patch_count'], 4)
+
+        res_cls = client.post('/api/detect/export_dataset/preview', json={
+            'source': 'hi_res_set',
+            'frame_key': 'f_0.png',
+            'preprocessing': {'enabled': True, 'isolate_objects': {'enabled': True, 'padding_percent': 10}},
+        })
+        self.assertEqual(res_cls.status_code, 200)
+        self.assertEqual(res_cls.get_json()['task'], 'classify')
+
+    def test_preprocess_aware_tiled_predict_and_nms(self):
+        exp_dir = self.yolo_dir / 'tiled_exp'
+        (exp_dir / 'datasets').mkdir(parents=True)
+        weights_dir = exp_dir / 'model' / 'train' / 'weights'
+        weights_dir.mkdir(parents=True)
+        best_pt = weights_dir / 'best.pt'
+        best_pt.write_bytes(b'fake-tiled-weights')
+
+        (exp_dir / 'config.json').write_text(json.dumps({
+            'task': 'detect',
+            'names': ['th'],
+            'preprocessing': {
+                'enabled': True,
+                'static_crop': {'enabled': False, 'horizontal_range': [0, 100], 'vertical_range': [0, 100]},
+                'tile': {'enabled': True, 'rows': 2, 'cols': 2, 'overlap_percent': 25.0, 'keep_empty_ratio': 0.0},
+            },
+        }), encoding='utf-8')
+
+        pred_src = self.media_dir / 'overlap_scene'
+        pred_src.mkdir()
+        scene = np.zeros((100, 200, 3), dtype=np.uint8)
+        scene[44:56, 94:106] = (0, 255, 0)
+        ok, buf = cv2.imencode('.png', scene)
+        assert ok
+        (pred_src / 'scene.png').write_bytes(buf.tobytes())
+
+        class _FakeTensor:
+            def __init__(self, arr):
+                self._arr = np.array(arr, dtype=np.float32)
+
+            def cpu(self):
+                return self
+
+            def numpy(self):
+                return self._arr
+
+        class _FakeBox:
+            def __init__(self, xywhn, conf=0.91):
+                self.xywhn = _FakeTensor([xywhn])
+                self.conf = _FakeTensor([conf])
+                self.cls = _FakeTensor([0])
+
+        class _FakeResult:
+            def __init__(self, boxes):
+                self.names = {0: 'th'}
+                self.boxes = boxes
+
+        class _TileDetectorYOLO:
+            def __init__(self):
+                self.calls = 0
+
+            def predict(self, patch, *args, **kwargs):
+                self.calls += 1
+                ph, pw = patch.shape[:2]
+                ys, xs = np.where(patch[:, :, 1] > 200)
+                if xs.size == 0:
+                    return [_FakeResult([])]
+                x1, x2 = float(xs.min()), float(xs.max() + 1)
+                y1, y2 = float(ys.min()), float(ys.max() + 1)
+                xywhn = [(x1 + x2) / 2.0 / pw, (y1 + y2) / 2.0 / ph, (x2 - x1) / pw, (y2 - y1) / ph]
+                return [_FakeResult([_FakeBox(xywhn, conf=0.90 + 0.01 * self.calls)])]
+
+        fake_yolo = _TileDetectorYOLO()
+        runtime = build_runtime_data_store(media_dir=self.media_dir, yolo_dir=self.yolo_dir)
+        app.config['data'] = runtime
+        client = app.test_client()
+
+        with patch.object(detect_predict, 'load_yolo_model', return_value=fake_yolo):
+            res = client.post('/api/detect/predict/start', json={
+                'source': 'overlap_scene',
+                'model': 'tiled_exp/model/train/weights/best.pt',
+                'conf': 0.4,
+                'mode': 'frame',
+                'frame_key': 'scene.png',
+                'overwrite': True,
+            })
+            self.assertEqual(res.status_code, 200)
+            for _ in range(40):
+                if runtime['predict']['status'] in ('completed', 'error'):
+                    break
+                time.sleep(0.05)
+            self.assertEqual(runtime['predict']['status'], 'completed')
+
+        self.assertEqual(fake_yolo.calls, 4)
+        upd = client.get(
+            '/api/update_frame?source=overlap_scene&frame_key=scene.png'
+            '&model=tiled_exp/model/train/weights/best.pt'
+        ).get_json()
+        pred_boxes = upd['annotation']['detections']['result']['boxes']
+        self.assertEqual(len(pred_boxes), 1)
+        np.testing.assert_allclose(pred_boxes[0]['xywhn'], [0.5, 0.5, 12.0 / 200.0, 12.0 / 100.0], atol=1e-4)
 
 
 if __name__ == '__main__':

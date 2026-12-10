@@ -1567,12 +1567,134 @@ input[type=range]::-moz-range-thumb {
     line-height: 1.35;
 }
 
+.aug-trigger-btn.pre-on {
+    background-color: #3a2e18;
+    color: #ffd57e;
+    border: 1px solid #f39c12;
+}
+
+.aug-trigger-btn.pre-on.aug-on {
+    background: linear-gradient(90deg, #3a2e18 0%, #1f5f4b 100%);
+    color: #fff;
+    border: 1px solid #2ecc71;
+}
+
+.aug-pipeline-tabs {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.aug-left-pane {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    min-height: 0;
+}
+
+.pipe-step-banner {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 8px 11px;
+    border-radius: 6px;
+    border: 1px solid #3d3d3d;
+    background: #202328;
+}
+
+.pipe-step-banner.pre {
+    border-left: 3px solid #f39c12;
+}
+
+.pipe-step-banner.aug {
+    border-left: 3px solid #2ecc71;
+}
+
+.pipe-step-hint {
+    font-size: 0.71rem;
+    color: #9aa4af;
+    margin-left: 24px;
+}
+
+.pipe-cards-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.pipe-cards-wrap.disabled-look {
+    opacity: 0.52;
+}
+
+.pre-card-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    cursor: pointer;
+}
+
+.pre-card-toggle input[type="checkbox"] {
+    width: 15px;
+    height: 15px;
+    accent-color: #f39c12;
+    cursor: pointer;
+    margin: 0;
+}
+
+.pre-presets-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-bottom: 8px;
+}
+
+.pre-range-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+}
+
+.pre-tile-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 8px;
+}
+
+.pre-dual-num {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 0.76rem;
+    color: #aaa;
+}
+
+.pre-dual-num input[type="number"] {
+    width: 64px;
+    padding: 5px 6px;
+    font-size: 0.82rem;
+}
+
+.pre-iso-notice {
+    margin-top: 6px;
+    padding: 6px 8px;
+    border-radius: 4px;
+    background: rgba(155, 89, 182, 0.14);
+    border: 1px solid rgba(155, 89, 182, 0.45);
+    color: #e0b0ff;
+    font-size: 0.73rem;
+    line-height: 1.35;
+}
+
 @media (max-width: 780px) {
     .aug-modal-body {
         grid-template-columns: 1fr;
         overflow-y: auto;
     }
-    .aug-controls-col {
+    .aug-left-pane, .aug-controls-col {
         overflow-y: visible;
+    }
+    .pre-range-grid, .pre-tile-grid {
+        grid-template-columns: 1fr 1fr;
     }
 }

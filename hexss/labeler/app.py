@@ -25,6 +25,8 @@ from hexss.labeler.config import (
     data_store as default_data_store,
 )
 from hexss.labeler.detect_predict import (
+    STANDARD_CLS_MODELS,
+    STANDARD_MODELS,
     clear_predictions,
     dismiss_prediction,
     list_available_models,
@@ -45,8 +47,19 @@ from hexss.labeler.media_dataset import (
 )
 from hexss.labeler.augmentation import (
     apply_sampled_params,
+    has_any_active_transform,
     sample_random_params,
     sanitize_aug_config,
+)
+from hexss.labeler.preprocessing import (
+    compute_inference_windows,
+    generate_detection_patches,
+    get_export_task_type,
+    is_isolate_objects_active,
+    is_static_crop_active,
+    is_tile_active,
+    isolate_objects_from_frame,
+    sanitize_preprocess_config,
 )
 from hexss.json import json_load, json_update
 
@@ -162,6 +175,16 @@ def _get_hardware_info() -> dict:
     return info
 
 
+def _count_classify_split_images(split_dir: Path) -> int:
+    if not split_dir.is_dir():
+        return 0
+    total = 0
+    for sub in split_dir.iterdir():
+        if sub.is_dir() and sub.name not in {'images', 'labels'} and not sub.name.startswith('.'):
+            total += sum(1 for p in sub.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS)
+    return total
+
+
 def _list_exported_datasets(yolo_dir: Path) -> list[dict]:
     items: list[dict] = []
     if not yolo_dir.exists() or not yolo_dir.is_dir():
@@ -175,12 +198,18 @@ def _list_exported_datasets(yolo_dir: Path) -> list[dict]:
         meta = json_load(cfg_file, {}) if cfg_file.is_file() else {}
         if not ready and not (entry / 'model').exists():
             continue
-        train_cnt = len(list((ds_dir / 'train' / 'images').glob('*'))) if (ds_dir / 'train' / 'images').is_dir() else 0
-        val_cnt = len(list((ds_dir / 'valid' / 'images').glob('*'))) if (ds_dir / 'valid' / 'images').is_dir() else 0
+        task_type = str(meta.get('task') or 'detect') if isinstance(meta, dict) else 'detect'
+        if task_type == 'classify':
+            train_cnt = _count_classify_split_images(ds_dir / 'train')
+            val_cnt = _count_classify_split_images(ds_dir / 'valid')
+        else:
+            train_cnt = len(list((ds_dir / 'train' / 'images').glob('*'))) if (ds_dir / 'train' / 'images').is_dir() else 0
+            val_cnt = len(list((ds_dir / 'valid' / 'images').glob('*'))) if (ds_dir / 'valid' / 'images').is_dir() else 0
         names = meta.get('names', []) if isinstance(meta, dict) else []
         items.append({
             'name': entry.name,
             'ready': ready,
+            'task': task_type,
             'names': names if isinstance(names, list) else [],
             'nc': len(names) if isinstance(names, list) else 0,
             'base_frames': int(meta.get('base_frames', 0) or 0),
@@ -189,6 +218,7 @@ def _list_exported_datasets(yolo_dir: Path) -> list[dict]:
             'train_images': train_cnt,
             'valid_images': val_cnt,
             'valid_ratio': float(meta.get('valid_ratio', 0.2) if isinstance(meta, dict) else 0.2),
+            'preprocessing': meta.get('preprocessing') if isinstance(meta, dict) else None,
         })
     return items
 
@@ -221,6 +251,7 @@ def export_task(data_store: dict) -> None:
             workers=params.get('workers', 4),
             progress_data=export_data,
             augmentation=params.get('augmentation'),
+            preprocessing=params.get('preprocessing'),
         )
 
     except Exception as e:
@@ -258,9 +289,15 @@ _ANSI_ESCAPE_RE = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|[\x00-\
 _EPOCH_PROGRESS_RE = re.compile(
     r"^\s*(\d+)/(\d+)\s+\S+\s+([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)\s+\d+\s+\d+:\s+(\d+)%"
 )
+_EPOCH_CLS_PROGRESS_RE = re.compile(
+    r"^\s*(\d+)/(\d+)\s+\S+\s+([0-9.]+)\s+\d+\s+\d+:\s+(\d+)%"
+)
 _EPOCH_GENERIC_RE = re.compile(r"(\d+)/(\d+)\s+.*?\s+(\d+)%")
 _VAL_ALL_RE = re.compile(
     r"^\s*all\s+(\d+)\s+(\d+)\s+([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)\s+([0-9.]+)"
+)
+_VAL_CLS_ALL_RE = re.compile(
+    r"^\s*all\s+([0-9.]+)\s+([0-9.]+)\s*$"
 )
 _TRANSIENT_PROGRESS_RE = re.compile(r"\d+%\s*[─━▏▎▍▌▋▊▉█-]+|\b\d+\.\d+it/s\b|\bScanning\b.*\d+%")
 
@@ -372,21 +409,30 @@ def train_task(data_store: dict) -> None:
                 f"Exported dataset '{folder_name}' not found. Please export dataset first."
             )
 
-        names = json_load(config_path).get('names', [])
+        export_meta = json_load(config_path, {})
+        names = export_meta.get('names', []) if isinstance(export_meta, dict) else []
         if not names:
             raise ValueError(f"No classes found in {config_path}.")
 
-        _write_yolo_yaml(yaml_path, dataset_dir, names)
+        task_type = str(export_meta.get('task') or 'detect') if isinstance(export_meta, dict) else 'detect'
+        if task_type != 'classify':
+            task_type = 'detect'
+            _write_yolo_yaml(yaml_path, dataset_dir, names)
 
         print('parameters')
         pprint(parameters)
 
         raw_model = str(parameters.get('model') or 'yolo11m.pt').strip()
+        if task_type == 'classify' and raw_model in STANDARD_MODELS:
+            raw_model = raw_model[:-3] + '-cls.pt'
+        elif task_type == 'detect' and raw_model in STANDARD_CLS_MODELS:
+            raw_model = raw_model.replace('-cls.pt', '.pt')
+
         resolved_model = resolve_model_path(raw_model, base_dir)
         model_arg = Path(resolved_model).as_posix() if Path(resolved_model).is_absolute() else resolved_model
 
         epochs = max(1, int(parameters.get('epochs', 100)))
-        imgsz = max(32, int(parameters.get('imgsz', 640)))
+        imgsz = max(32, int(parameters.get('imgsz', 224 if task_type == 'classify' else 640)))
         batch = int(parameters.get('batch', 16))
         patience = max(0, int(parameters.get('patience', 50)))
         workers = max(0, min(16, int(parameters.get('workers', 2))))
@@ -395,10 +441,11 @@ def train_task(data_store: dict) -> None:
         exist_ok = bool(parameters.get('exist_ok', False))
         project = parameters.get('project', 'runs')
 
+        data_arg = dataset_dir.as_posix() if task_type == 'classify' else yaml_path.name
         cmd = [
-            'yolo', 'detect', 'train',
+            'yolo', task_type, 'train',
             f'model={model_arg}',
-            f'data={yaml_path.name}',
+            f'data={data_arg}',
             f'epochs={epochs}',
             f'imgsz={imgsz}',
             f'batch={batch}',
@@ -453,16 +500,24 @@ def train_task(data_store: dict) -> None:
                 training['result']['message'] = cleaned
 
                 ep_match = _EPOCH_PROGRESS_RE.match(cleaned)
-                gen_match = ep_match or _EPOCH_GENERIC_RE.search(cleaned)
+                cls_ep_match = None if ep_match else _EPOCH_CLS_PROGRESS_RE.match(cleaned)
+                gen_match = ep_match or cls_ep_match or _EPOCH_GENERIC_RE.search(cleaned)
                 if ep_match:
                     metrics['box_loss'] = round(float(ep_match.group(3)), 4)
                     metrics['cls_loss'] = round(float(ep_match.group(4)), 4)
                     metrics['dfl_loss'] = round(float(ep_match.group(5)), 4)
+                elif cls_ep_match:
+                    metrics['cls_loss'] = round(float(cls_ep_match.group(3)), 4)
 
                 if gen_match:
                     current_epoch = int(gen_match.group(1))
                     total_epochs = max(1, int(gen_match.group(2)))
-                    epoch_percent = int(gen_match.group(6) if ep_match else gen_match.group(3))
+                    if ep_match:
+                        epoch_percent = int(ep_match.group(6))
+                    elif cls_ep_match:
+                        epoch_percent = int(cls_ep_match.group(4))
+                    else:
+                        epoch_percent = int(gen_match.group(3))
 
                     total_progress_ratio = (current_epoch - 1 + (epoch_percent / 100.0)) / total_epochs
                     elapsed_time = time.time() - start_time
@@ -481,6 +536,7 @@ def train_task(data_store: dict) -> None:
                     continue
 
                 val_match = _VAL_ALL_RE.match(cleaned)
+                cls_val_match = None if val_match else _VAL_CLS_ALL_RE.match(cleaned)
                 if val_match:
                     metrics['precision'] = round(float(val_match.group(3)), 4)
                     metrics['recall'] = round(float(val_match.group(4)), 4)
@@ -491,6 +547,14 @@ def train_task(data_store: dict) -> None:
                     prev_best = metrics.get('best_map50')
                     if prev_best is None or map50 > prev_best:
                         metrics['best_map50'] = map50
+                elif cls_val_match:
+                    top1 = round(float(cls_val_match.group(1)), 4)
+                    top5 = round(float(cls_val_match.group(2)), 4)
+                    metrics['map50'] = top1
+                    metrics['map50_95'] = top5
+                    prev_best = metrics.get('best_map50')
+                    if prev_best is None or top1 > prev_best:
+                        metrics['best_map50'] = top1
                 elif 'Results saved to ' in cleaned:
                     training['result']['percent'] = 100
                     saved_part = cleaned.split('Results saved to ', 1)[1].strip().strip("'\"")
@@ -891,6 +955,7 @@ def api_detect_export_dataset_start():
         return jsonify({'status': 'error', 'message': str(e)}), 400
 
     valid_ratio = max(0.0, min(0.95, float(req.get('valid_ratio', 0.2))))
+    pre_cfg = sanitize_preprocess_config(req.get('preprocessing'))
     aug_cfg = sanitize_aug_config(req.get('augmentation'))
 
     export_dataset['status'] = 'running'
@@ -905,6 +970,7 @@ def api_detect_export_dataset_start():
         'input_path': source,
         'valid_ratio': valid_ratio,
         'workers': int(req.get('workers', 4)),
+        'preprocessing': pre_cfg,
         'augmentation': aug_cfg,
     }
     t = threading.Thread(target=export_task, args=(data_store,), daemon=True)
@@ -949,32 +1015,120 @@ def api_detect_export_dataset_preview():
         if xywhn and len(xywhn) == 4:
             box_items.append((label, [float(v) for v in xywhn]))
 
-    aug_cfg = sanitize_aug_config(req.get('augmentation'))
-    sampled = sample_random_params(aug_cfg)
-    aug_img, aug_boxes = apply_sampled_params(
-        frame,
-        box_items,
-        sampled,
-        border_value=aug_cfg['border_value'],
-        min_visibility=aug_cfg['min_visibility'],
-        min_box_px=aug_cfg['min_box_px'],
-    )
+    orig_h, orig_w = frame.shape[:2]
+    pre_cfg = sanitize_preprocess_config(req.get('preprocessing'))
+    task_type = get_export_task_type(pre_cfg)
+    raw_aug = req.get('augmentation')
+    aug_cfg = sanitize_aug_config(raw_aug)
+    do_aug = bool(aug_cfg.get('enabled', False)) and has_any_active_transform(aug_cfg)
+    sampled = sample_random_params(aug_cfg) if do_aug else {
+        'hflip': False, 'vflip': False, 'rot90_mode': 'none',
+        'angle_deg': 0.0, 'shear_x_deg': 0.0, 'shear_y_deg': 0.0,
+        'sat_scale': 1.0, 'exposure_stops': 0.0, 'brightness_delta': 0.0, 'hue_shift_deg': 0.0,
+    }
 
-    # Draw recomputed axis-aligned boxes onto preview image
-    vis = aug_img.copy()
-    h_vis, w_vis = vis.shape[:2]
-    thickness = max(2, int(round(min(h_vis, w_vis) / 220)))
-    for label, (ncx, ncy, nw, nh) in aug_boxes:
-        bw, bh = nw * w_vis, nh * h_vis
-        x1 = int(round(ncx * w_vis - bw / 2.0))
-        y1 = int(round(ncy * h_vis - bh / 2.0))
-        x2 = int(round(x1 + bw))
-        y2 = int(round(y1 + bh))
-        cv2.rectangle(vis, (x1, y1), (x2, y2), (46, 204, 113), thickness)
-        cv2.putText(
-            vis, str(label), (x1, max(16, y1 - 5)),
-            cv2.FONT_HERSHEY_SIMPLEX, 0.5, (46, 204, 113), max(1, thickness - 1), cv2.LINE_AA
+    preview_mode = str(req.get('preview_mode') or 'sample').strip().lower()
+    patch_count = 1
+    chosen_suffix = ''
+    chosen_label = ''
+
+    if preview_mode == 'overview' and not is_isolate_objects_active(pre_cfg):
+        vis = frame.copy()
+        if is_static_crop_active(pre_cfg) or is_tile_active(pre_cfg):
+            dark = (vis.astype(np.float32) * 0.42).astype(np.uint8)
+            wins = compute_inference_windows(orig_w, orig_h, pre_cfg)
+            patch_count = len(wins)
+            for wx1, wy1, wx2, wy2 in wins:
+                dark[wy1:wy2, wx1:wx2] = vis[wy1:wy2, wx1:wx2]
+            vis = dark
+            thickness_grid = max(2, int(round(min(orig_h, orig_w) / 320)))
+            for idx_w, (wx1, wy1, wx2, wy2) in enumerate(wins):
+                cv2.rectangle(vis, (wx1, wy1), (wx2 - 1, wy2 - 1), (255, 196, 0), thickness_grid)
+                if len(wins) > 1:
+                    cv2.putText(
+                        vis, f"T{idx_w + 1}", (wx1 + 6, wy1 + 22),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 196, 0), max(1, thickness_grid - 1), cv2.LINE_AA
+                    )
+        aug_boxes = box_items
+        thickness = max(2, int(round(min(orig_h, orig_w) / 240)))
+        for label, (ncx, ncy, nw, nh) in aug_boxes:
+            bw, bh = nw * orig_w, nh * orig_h
+            x1 = int(round(ncx * orig_w - bw / 2.0))
+            y1 = int(round(ncy * orig_h - bh / 2.0))
+            x2 = int(round(x1 + bw))
+            y2 = int(round(y1 + bh))
+            cv2.rectangle(vis, (x1, y1), (x2, y2), (46, 204, 113), thickness)
+        out_h, out_w = vis.shape[:2]
+    elif task_type == 'classify':
+        iso_samples = isolate_objects_from_frame(frame, box_items, pre_cfg)
+        patch_count = len(iso_samples)
+        if iso_samples:
+            req_idx = req.get('tile_index')
+            pick_idx = int(req_idx) % len(iso_samples) if isinstance(req_idx, int) else int(time.time() * 1000) % len(iso_samples)
+            picked = iso_samples[pick_idx]
+            chosen_suffix = picked.suffix
+            chosen_label = str(picked.label)
+            base_img = picked.image
+            if do_aug:
+                base_img, _ = apply_sampled_params(
+                    base_img,
+                    [(chosen_label, [0.5, 0.5, 1.0, 1.0])],
+                    sampled,
+                    border_value=aug_cfg['border_value'],
+                    min_visibility=0.01,
+                    min_box_px=1.0,
+                )
+            vis = base_img.copy()
+            aug_boxes = [(chosen_label, [0.5, 0.5, 1.0, 1.0])]
+        else:
+            vis = frame.copy()
+            aug_boxes = []
+        out_h, out_w = vis.shape[:2]
+    else:
+        patches = generate_detection_patches(
+            frame,
+            box_items,
+            pre_cfg,
+            keep_all_for_preview=True,
         )
+        patch_count = len(patches)
+        non_empty = [p for p in patches if p.boxes]
+        pool = non_empty if non_empty else patches
+        if pool:
+            req_idx = req.get('tile_index')
+            pick_idx = int(req_idx) % len(pool) if isinstance(req_idx, int) else int(time.time() * 1000) % len(pool)
+            picked = pool[pick_idx]
+            chosen_suffix = picked.suffix
+            base_img, base_boxes = picked.image, picked.boxes
+        else:
+            base_img, base_boxes = frame, box_items
+
+        if do_aug:
+            aug_img, aug_boxes = apply_sampled_params(
+                base_img,
+                base_boxes,
+                sampled,
+                border_value=aug_cfg['border_value'],
+                min_visibility=aug_cfg['min_visibility'],
+                min_box_px=aug_cfg['min_box_px'],
+            )
+        else:
+            aug_img, aug_boxes = base_img, base_boxes
+
+        vis = aug_img.copy()
+        out_h, out_w = vis.shape[:2]
+        thickness = max(2, int(round(min(out_h, out_w) / 220)))
+        for label, (ncx, ncy, nw, nh) in aug_boxes:
+            bw, bh = nw * out_w, nh * out_h
+            x1 = int(round(ncx * out_w - bw / 2.0))
+            y1 = int(round(ncy * out_h - bh / 2.0))
+            x2 = int(round(x1 + bw))
+            y2 = int(round(y1 + bh))
+            cv2.rectangle(vis, (x1, y1), (x2, y2), (46, 204, 113), thickness)
+            cv2.putText(
+                vis, str(label), (x1, max(16, y1 - 5)),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (46, 204, 113), max(1, thickness - 1), cv2.LINE_AA
+            )
 
     ok, buf = cv2.imencode('.jpg', vis, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
     if not ok:
@@ -984,8 +1138,14 @@ def api_detect_export_dataset_preview():
     return jsonify({
         'status': 'success',
         'frame_key': frame_key,
+        'task': task_type,
         'image': f"data:image/jpeg;base64,{b64}",
         'box_count': len(aug_boxes),
+        'orig_size': [orig_w, orig_h],
+        'output_size': [out_w, out_h],
+        'patch_count': patch_count,
+        'patch_suffix': chosen_suffix,
+        'class_label': chosen_label,
         'sampled': sampled,
     })
 

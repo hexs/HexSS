@@ -4,6 +4,13 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from hexss.labeler.media_dataset import MediaDataset
+import numpy as np
+from typing import Sequence, Tuple
+from hexss.labeler.preprocessing import (
+    compute_inference_windows,
+    sanitize_preprocess_config,
+    unproject_xywhn_from_window,
+)
 from hexss.json import json_dump, json_load
 
 DETECTION_SCHEMA_VERSION = 2
@@ -16,6 +23,14 @@ STANDARD_MODELS = [
     'yolo11m.pt',
     'yolo11l.pt',
     'yolo11x.pt',
+]
+
+STANDARD_CLS_MODELS = [
+    'yolo11n-cls.pt',
+    'yolo11s-cls.pt',
+    'yolo11m-cls.pt',
+    'yolo11l-cls.pt',
+    'yolo11x-cls.pt',
 ]
 
 
@@ -57,7 +72,7 @@ def resolve_model_path(model_name: str, yolo_dir: Path) -> str:
     if not model_name or not isinstance(model_name, str):
         raise ValueError("Model name is required")
     cleaned = model_name.strip()
-    if cleaned in STANDARD_MODELS:
+    if cleaned in STANDARD_MODELS or cleaned in STANDARD_CLS_MODELS:
         return cleaned
 
     yolo_resolved = Path(yolo_dir).resolve()
@@ -220,21 +235,85 @@ def _build_storage_dict(normalized: Dict[str, Any], latest_model: Optional[str] 
     }
 
 
-def format_yolo_result(
-        frame_key: str,
-        result: Any,
-        img_shape: tuple,
-        model_name: str = 'yolo11m.pt',
-        conf_threshold: float = 0.5,
-        imgsz: int = 640,
-) -> Dict[str, Any]:
-    """Convert a single Ultralytics Results object to a model entry + v2 wrapper metadata."""
-    h, w = img_shape[:2]
-    norm_model = normalize_model_key(model_name)
-    boxes_data: List[Dict[str, Any]] = []
-    names_map = getattr(result, 'names', {}) or {}
+def resolve_model_export_metadata(model_path: str) -> Dict[str, Any]:
+    """
+    Inspect parent directories of a trained `.pt` checkpoint (up to 5 levels)
+    to locate the exported dataset `config.json` (containing `task` and `preprocessing`).
+    """
+    p = Path(str(model_path))
+    if not p.is_absolute() and not p.exists():
+        return {}
+    cur = p.parent
+    for _ in range(5):
+        cfg_file = cur / 'config.json'
+        ds_dir = cur / 'datasets'
+        if cfg_file.is_file() and ds_dir.is_dir():
+            data = json_load(cfg_file, default={})
+            return data if isinstance(data, dict) else {}
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return {}
 
-    for box in getattr(result, 'boxes', []):
+
+def _box_iou_and_ios(a_xywhn: Sequence[float], b_xywhn: Sequence[float]) -> Tuple[float, float]:
+    """Return (IoU, IoMinArea) between two normalized `[cx, cy, w, h]` boxes."""
+    acx, acy, aw, ah = [float(v) for v in a_xywhn]
+    bcx, bcy, bw, bh = [float(v) for v in b_xywhn]
+    ax1, ay1, ax2, ay2 = acx - aw / 2.0, acy - ah / 2.0, acx + aw / 2.0, acy + ah / 2.0
+    bx1, by1, bx2, by2 = bcx - bw / 2.0, bcy - bh / 2.0, bcx + bw / 2.0, bcy + bh / 2.0
+
+    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+    iw, ih = max(0.0, ix2 - ix1), max(0.0, iy2 - iy1)
+    inter = iw * ih
+    if inter <= 0.0:
+        return 0.0, 0.0
+
+    area_a = max(1e-9, aw * ah)
+    area_b = max(1e-9, bw * bh)
+    union = max(1e-9, area_a + area_b - inter)
+    return inter / union, inter / min(area_a, area_b)
+
+
+def class_aware_nms(
+    boxes: Sequence[Dict[str, Any]],
+    iou_threshold: float = 0.45,
+    contain_threshold: float = 0.80,
+) -> List[Dict[str, Any]]:
+    """
+    Deduplicate overlapping multi-tile predictions of the same class:
+    suppresses duplicates exceeding `iou_threshold` OR nested boundary fragments
+    exceeding `contain_threshold` (Intersection-over-Smaller-Area).
+    """
+    if len(boxes) <= 1:
+        return list(boxes)
+
+    ordered = sorted(boxes, key=lambda b: float(b.get('conf', 0.0)), reverse=True)
+    kept: List[Dict[str, Any]] = []
+
+    for cand in ordered:
+        c_label = cand.get('label', cand.get('cls'))
+        c_xywhn = cand.get('xywhn', [0, 0, 0, 0])
+        suppress = False
+        for k in kept:
+            if k.get('label', k.get('cls')) != c_label:
+                continue
+            iou, ios = _box_iou_and_ios(c_xywhn, k.get('xywhn', [0, 0, 0, 0]))
+            if iou >= iou_threshold or ios >= contain_threshold:
+                suppress = True
+                break
+        if not suppress:
+            kept.append(cand)
+    return kept
+
+
+def _extract_raw_result_boxes(result: Any, norm_model: str) -> Tuple[List[Dict[str, Any]], List[str]]:
+    names_map = getattr(result, 'names', {}) or {}
+    names_list = list(names_map.values()) if isinstance(names_map, dict) else list(names_map)
+    boxes_data: List[Dict[str, Any]] = []
+
+    for box in getattr(result, 'boxes', []) or []:
         xywhn = box.xywhn.cpu().numpy()[0].tolist()
         conf = float(box.conf.cpu().numpy()[0])
         cls_id = int(box.cls.cpu().numpy()[0])
@@ -246,8 +325,20 @@ def format_yolo_result(
             'label': str(label),
             'model': norm_model,
         })
+    return boxes_data, names_list
 
-    names_list = list(names_map.values()) if isinstance(names_map, dict) else list(names_map)
+
+def _build_detection_payload_from_boxes(
+    frame_key: str,
+    img_shape: tuple,
+    boxes_data: List[Dict[str, Any]],
+    names_list: List[str],
+    model_name: str = 'yolo11m.pt',
+    conf_threshold: float = 0.5,
+    imgsz: int = 640,
+) -> Dict[str, Any]:
+    h, w = img_shape[:2]
+    norm_model = normalize_model_key(model_name)
     now_iso = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
     model_entry = {
@@ -272,6 +363,98 @@ def format_yolo_result(
             'boxes': boxes_data,
         },
     }
+
+
+def format_yolo_result(
+    frame_key: str,
+    result: Any,
+    img_shape: tuple,
+    model_name: str = 'yolo11m.pt',
+    conf_threshold: float = 0.5,
+    imgsz: int = 640,
+) -> Dict[str, Any]:
+    """Convert a single Ultralytics Results object to a model entry + v2 wrapper metadata."""
+    norm_model = normalize_model_key(model_name)
+    boxes_data, names_list = _extract_raw_result_boxes(result, norm_model)
+    return _build_detection_payload_from_boxes(
+        frame_key,
+        img_shape,
+        boxes_data,
+        names_list,
+        model_name=norm_model,
+        conf_threshold=conf_threshold,
+        imgsz=imgsz,
+    )
+
+
+def run_preprocess_aware_predict(
+    model: Any,
+    frame: np.ndarray,
+    frame_key: str,
+    *,
+    model_name: str,
+    conf: float,
+    imgsz: int,
+    device: Any,
+    preprocess_config: Optional[Dict[str, Any]] = None,
+    nms_iou: float = 0.45,
+) -> Dict[str, Any]:
+    """
+    Run YOLO inference on `frame` honoring the exported `preprocess_config`:
+    - Full frame when preprocessing is disabled.
+    - Cropped ROI when Static Crop is active, unprojecting boxes back to full frame.
+    - Multi-tile crops when Tile is active, unprojecting all boxes back to full frame
+      and merging duplicate overlap detections via `class_aware_nms`.
+    """
+    full_h, full_w = frame.shape[:2]
+    norm_model = normalize_model_key(model_name)
+    pre_cfg = sanitize_preprocess_config(preprocess_config)
+    windows = compute_inference_windows(full_w, full_h, pre_cfg)
+
+    is_full_single = (
+        len(windows) == 1 and windows[0] == (0, 0, full_w, full_h)
+    )
+    if is_full_single:
+        results = model.predict(frame, conf=conf, imgsz=imgsz, verbose=False, device=device)
+        return format_yolo_result(
+            frame_key,
+            results[0],
+            frame.shape,
+            model_name=norm_model,
+            conf_threshold=conf,
+            imgsz=imgsz,
+        )
+
+    merged_boxes: List[Dict[str, Any]] = []
+    names_list: List[str] = []
+
+    for win in windows:
+        wx1, wy1, wx2, wy2 = win
+        patch = np.ascontiguousarray(frame[wy1:wy2, wx1:wx2])
+        if patch.size == 0:
+            continue
+        results = model.predict(patch, conf=conf, imgsz=imgsz, verbose=False, device=device)
+        raw_boxes, r_names = _extract_raw_result_boxes(results[0], norm_model)
+        if r_names and not names_list:
+            names_list = r_names
+        for b in raw_boxes:
+            full_xywhn = unproject_xywhn_from_window(b['xywhn'], win, full_w, full_h)
+            b_mapped = dict(b)
+            b_mapped['xywhn'] = [round(float(v), 6) for v in full_xywhn]
+            merged_boxes.append(b_mapped)
+
+    if len(windows) > 1 and merged_boxes:
+        merged_boxes = class_aware_nms(merged_boxes, iou_threshold=nms_iou)
+
+    return _build_detection_payload_from_boxes(
+        frame_key,
+        frame.shape,
+        merged_boxes,
+        names_list,
+        model_name=norm_model,
+        conf_threshold=conf,
+        imgsz=imgsz,
+    )
 
 
 def has_model_prediction(detection_dir: Path, frame_key: str, model_name: str) -> bool:
@@ -452,6 +635,14 @@ def predict_task(data_store: dict) -> None:
         start_frame_key = params.get('frame_key')
         overwrite = bool(params.get('overwrite', mode == 'frame'))
 
+        export_meta = resolve_model_export_metadata(model_path)
+        if str(export_meta.get('task') or 'detect') == 'classify' or model_name.endswith('-cls.pt'):
+            raise ValueError(
+                f"Model {model_name!r} is a Classification model (trained with Isolate Objects) "
+                "and cannot predict bounding boxes directly."
+            )
+        model_pre_cfg = params.get('preprocessing') or export_meta.get('preprocessing')
+
         update_status(f"Loading {model_name}...", 0, "running", 0, 1)
         model_cache = data_store.setdefault('_predict_models', {})
         model_lock = data_store.setdefault('_predict_lock', threading.Lock())
@@ -494,14 +685,15 @@ def predict_task(data_store: dict) -> None:
                 update_status(f"Skipped unreadable frame {fk}", (i / total) * 100, processed=i, total=total)
                 continue
 
-            results = model.predict(frame, conf=conf, imgsz=imgsz, verbose=False, device=device)
-            payload = format_yolo_result(
+            payload = run_preprocess_aware_predict(
+                model,
+                frame,
                 fk,
-                results[0],
-                frame.shape,
                 model_name=model_name,
-                conf_threshold=conf,
+                conf=conf,
                 imgsz=imgsz,
+                device=device,
+                preprocess_config=model_pre_cfg,
             )
             save_detection_json(ds.detection_dir, fk, payload, model_name=model_name)
             update_status(f"Predicted {i}/{total}: {fk}", (i / total) * 100, processed=i, total=total)

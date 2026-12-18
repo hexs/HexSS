@@ -112,6 +112,9 @@
         <span class="panel-label">DATASET EXPORT</span>
         <div class="form-group" style="margin-bottom:6px;">
             <input type="text" id="outputFolderName" placeholder="Folder Name (e.g. export_v1)" value="export_result">
+            <div id="export-path-hint" style="font-size:0.68rem; color:#8f9aa3; font-family:monospace; margin-top:3px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">
+                &rarr; yolo/detect/export_result/datasets
+            </div>
         </div>
 
         <div class="btn-row" style="margin-bottom:6px;">
@@ -623,7 +626,7 @@
             </div>
 
             <div style="font-size:0.75rem; color:#888;">
-                YOLO_detect output: <span id="ws-yolo-dir-text" style="color:#bbb; font-family:monospace;">-</span>
+                YOLO output: <span id="ws-yolo-dir-text" style="color:#bbb; font-family:monospace;">-</span>
             </div>
         </div>
         <div class="modal-footer" style="gap:8px;">
@@ -849,7 +852,7 @@
 
                             <div id="pre-iso-notice" class="pre-iso-notice" style="display:none;">
                                 <i class="fa-solid fa-circle-info"></i>
-                                Exports to <code>datasets/{train,valid}/&lt;class&gt;/*.png</code> and trains with <code>yolo classify train</code> (disables Tile grid).
+                                Exports to <code>yolo/classify/&lt;folder&gt;/datasets/{train,valid}/&lt;class&gt;/*.png</code> and trains with <code>yolo classify train</code> (disables Tile grid).
                             </div>
                         </div>
                     </div>

@@ -468,7 +468,7 @@ if __name__ == '__main__':
             'status': 'idle',
             'threading': None,
             'parameters': {
-                'output_path': 'YOLO_detect/export_result',
+                'output_path': 'yolo/detect/export_result',
                 'all': True,
                 'input_path': '',
                 'valid_ratio': 0.2,

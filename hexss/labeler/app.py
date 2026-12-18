@@ -79,7 +79,10 @@ def _disable_static_cache(resp: Response) -> Response:
 
 
 def _get_yolo_dir(data_store: dict) -> Path:
-    return Path(data_store.get('yolo_dir', Path('YOLO_detect'))).resolve()
+    return Path(data_store.get('yolo_dir', DEFAULT_YOLO_DIR)).resolve()
+
+
+EXPORT_TASK_DIRS = ('detect', 'classify')
 
 
 def _safe_child_path(base_dir: Path, name: str) -> Path:
@@ -94,6 +97,73 @@ def _safe_child_path(base_dir: Path, name: str) -> Path:
     if target.parent != base_resolved:
         raise ValueError(f"Path escapes base directory: {name!r}")
     return target
+
+
+def _resolve_export_output_path(yolo_dir: Path, folder_name: str, task_type: str) -> tuple[str, Path]:
+    """Resolve an export dataset path under `<yolo_dir>/<task>/<leaf>` safely."""
+    task = 'classify' if task_type == 'classify' else 'detect'
+    if not folder_name or not isinstance(folder_name, str):
+        raise ValueError("Missing path name")
+    cleaned = folder_name.strip().replace('\\', '/').strip('/')
+    if not cleaned:
+        raise ValueError("Missing path name")
+
+    if '/' in cleaned:
+        parts = cleaned.split('/')
+        if len(parts) != 2 or parts[0] not in EXPORT_TASK_DIRS:
+            raise ValueError(f"Invalid export folder name: {folder_name!r}")
+        leaf = parts[1]
+    else:
+        leaf = cleaned
+
+    target = _safe_child_path(yolo_dir.resolve() / task, leaf)
+    return f"{task}/{target.name}", target
+
+
+def _resolve_training_dataset_path(
+        yolo_dir: Path,
+        folder_name: str,
+        preferred_task: Optional[str] = None,
+) -> tuple[str, Path]:
+    """Resolve a dataset folder (`<task>/<leaf>` or `<leaf>`) inside `<yolo_dir>`."""
+    if not folder_name or not isinstance(folder_name, str):
+        raise ValueError("Missing path name")
+    cleaned = folder_name.strip().replace('\\', '/').strip('/')
+    if not cleaned:
+        raise ValueError("Missing path name")
+
+    yolo_resolved = yolo_dir.resolve()
+    if '/' in cleaned:
+        parts = cleaned.split('/')
+        if len(parts) != 2 or parts[0] not in EXPORT_TASK_DIRS:
+            raise ValueError(f"Invalid dataset folder name: {folder_name!r}")
+        task, leaf = parts[0], parts[1]
+        target = _safe_child_path(yolo_resolved / task, leaf)
+        return f"{task}/{target.name}", target
+
+    _safe_child_path(yolo_resolved, cleaned)
+
+    pref = preferred_task if preferred_task in EXPORT_TASK_DIRS else None
+    candidates: list[tuple[str, Path]] = []
+    for t in EXPORT_TASK_DIRS:
+        cand = _safe_child_path(yolo_resolved / t, cleaned)
+        if (cand / 'config.json').is_file() and (cand / 'datasets').is_dir():
+            candidates.append((t, cand))
+
+    if pref:
+        for t, cand in candidates:
+            if t == pref:
+                return f"{t}/{cand.name}", cand
+    if len(candidates) == 1:
+        t, cand = candidates[0]
+        return f"{t}/{cand.name}", cand
+    if len(candidates) > 1:
+        candidates.sort(key=lambda item: (item[1] / 'config.json').stat().st_mtime, reverse=True)
+        t, cand = candidates[0]
+        return f"{t}/{cand.name}", cand
+
+    fallback_task = pref or 'detect'
+    return f"{fallback_task}/{cleaned}", _safe_child_path(yolo_resolved / fallback_task, cleaned)
 
 
 def _get_dataset(data_store: dict, source: Optional[str] = None) -> Optional[MediaDataset]:
@@ -192,37 +262,42 @@ def _list_exported_datasets(yolo_dir: Path) -> list[dict]:
     items: list[dict] = []
     if not yolo_dir.exists() or not yolo_dir.is_dir():
         return items
-    for entry in sorted(yolo_dir.iterdir(), key=lambda p: natural_sort_key(p.name)):
-        if not entry.is_dir() or entry.name.startswith('.'):
+    for task_dir_name in EXPORT_TASK_DIRS:
+        task_dir = yolo_dir / task_dir_name
+        if not task_dir.exists() or not task_dir.is_dir():
             continue
-        cfg_file = entry.resolve() / 'config.json'
-        ds_dir = entry.resolve() / 'datasets'
-        ready = cfg_file.is_file() and ds_dir.is_dir()
-        meta = json_load(cfg_file, {}) if cfg_file.is_file() else {}
-        if not ready and not (entry / 'model').exists():
-            continue
-        task_type = str(meta.get('task') or 'detect') if isinstance(meta, dict) else 'detect'
-        if task_type == 'classify':
-            train_cnt = _count_classify_split_images(ds_dir / 'train')
-            val_cnt = _count_classify_split_images(ds_dir / 'valid')
-        else:
-            train_cnt = len(list((ds_dir / 'train' / 'images').glob('*'))) if (ds_dir / 'train' / 'images').is_dir() else 0
-            val_cnt = len(list((ds_dir / 'valid' / 'images').glob('*'))) if (ds_dir / 'valid' / 'images').is_dir() else 0
-        names = meta.get('names', []) if isinstance(meta, dict) else []
-        items.append({
-            'name': entry.name,
-            'ready': ready,
-            'task': task_type,
-            'names': names if isinstance(names, list) else [],
-            'nc': len(names) if isinstance(names, list) else 0,
-            'base_frames': int(meta.get('base_frames', 0) or 0),
-            'augmented_frames': int(meta.get('augmented_frames', 0) or 0),
-            'total_images': int(meta.get('total_images', 0) or (train_cnt + val_cnt)),
-            'train_images': train_cnt,
-            'valid_images': val_cnt,
-            'valid_ratio': float(meta.get('valid_ratio', 0.2) if isinstance(meta, dict) else 0.2),
-            'preprocessing': meta.get('preprocessing') if isinstance(meta, dict) else None,
-        })
+        for entry in sorted(task_dir.iterdir(), key=lambda p: natural_sort_key(p.name)):
+            if not entry.is_dir() or entry.name.startswith('.'):
+                continue
+            cfg_file = entry.resolve() / 'config.json'
+            ds_dir = entry.resolve() / 'datasets'
+            ready = cfg_file.is_file() and ds_dir.is_dir()
+            meta = json_load(cfg_file, {}) if cfg_file.is_file() else {}
+            if not ready and not (entry / 'model').exists():
+                continue
+            task_type = str(meta.get('task') or task_dir_name) if isinstance(meta, dict) else task_dir_name
+            if task_type == 'classify':
+                train_cnt = _count_classify_split_images(ds_dir / 'train')
+                val_cnt = _count_classify_split_images(ds_dir / 'valid')
+            else:
+                train_cnt = len(list((ds_dir / 'train' / 'images').glob('*'))) if (ds_dir / 'train' / 'images').is_dir() else 0
+                val_cnt = len(list((ds_dir / 'valid' / 'images').glob('*'))) if (ds_dir / 'valid' / 'images').is_dir() else 0
+            names = meta.get('names', []) if isinstance(meta, dict) else []
+            items.append({
+                'name': f"{task_dir_name}/{entry.name}",
+                'leaf_name': entry.name,
+                'ready': ready,
+                'task': task_type,
+                'names': names if isinstance(names, list) else [],
+                'nc': len(names) if isinstance(names, list) else 0,
+                'base_frames': int(meta.get('base_frames', 0) or 0),
+                'augmented_frames': int(meta.get('augmented_frames', 0) or 0),
+                'total_images': int(meta.get('total_images', 0) or (train_cnt + val_cnt)),
+                'train_images': train_cnt,
+                'valid_images': val_cnt,
+                'valid_ratio': float(meta.get('valid_ratio', 0.2) if isinstance(meta, dict) else 0.2),
+                'preprocessing': meta.get('preprocessing') if isinstance(meta, dict) else None,
+            })
     return items
 
 
@@ -401,8 +476,11 @@ def train_task(data_store: dict) -> None:
     try:
         base_dir = _get_yolo_dir(data_store)
         base_dir.mkdir(parents=True, exist_ok=True)
-        folder_name = parameters.get('folder_name') or 'export_result'
-        export_dir = _safe_child_path(base_dir, folder_name)
+        raw_folder_name = parameters.get('folder_name') or 'export_result'
+        preferred_task = parameters.get('preferred_task')
+        folder_name, export_dir = _resolve_training_dataset_path(
+            base_dir, raw_folder_name, preferred_task=preferred_task
+        )
         dataset_dir = export_dir / 'datasets'
         config_path = export_dir / 'config.json'
         yaml_path = base_dir / 'temp_data.yaml'
@@ -951,9 +1029,13 @@ def api_detect_export_dataset_start():
     is_all = bool(req.get('all', False))
     source = req.get('source') or (media.source_path.name if media else None)
 
+    pre_cfg = sanitize_preprocess_config(req.get('preprocessing'))
+    aug_cfg = sanitize_aug_config(req.get('augmentation'))
+    task_type = get_export_task_type(pre_cfg)
+
     try:
         yolo_dir = _get_yolo_dir(data_store)
-        output_path = _safe_child_path(yolo_dir, folder_name)
+        rel_folder, output_path = _resolve_export_output_path(yolo_dir, folder_name, task_type)
     except ValueError as e:
         return jsonify({'status': 'error', 'message': str(e)}), 400
 
@@ -963,8 +1045,6 @@ def api_detect_export_dataset_start():
     raw_workers = req.get('workers')
 
     valid_ratio = max(0.0, min(0.95, float(default_val_ratio if raw_val_ratio is None else raw_val_ratio)))
-    pre_cfg = sanitize_preprocess_config(req.get('preprocessing'))
-    aug_cfg = sanitize_aug_config(req.get('augmentation'))
 
     export_dataset['status'] = 'running'
     export_dataset['result'] = {
@@ -972,7 +1052,7 @@ def api_detect_export_dataset_start():
         'message': 'Initializing...'
     }
     export_dataset['parameters'] = {
-        'folder_name': output_path.name,
+        'folder_name': rel_folder,
         'output_path': output_path,
         'all': is_all,
         'input_path': source,
@@ -1214,10 +1294,13 @@ def api_detect_training_start():
             return jsonify({'status': 'error', 'message': 'Training is already in progress'})
 
     req = request.get_json(silent=True) or {}
-    folder_name = (req.get('folder_name') or 'export_result').strip()
+    raw_folder_name = (req.get('folder_name') or 'export_result').strip()
+    preferred_task = (req.get('task') or '').strip().lower() or None
     yolo_dir = _get_yolo_dir(data_store)
     try:
-        _safe_child_path(yolo_dir, folder_name)
+        folder_name, _ = _resolve_training_dataset_path(
+            yolo_dir, raw_folder_name, preferred_task=preferred_task
+        )
     except ValueError as e:
         return jsonify({'status': 'error', 'message': str(e)}), 400
 
@@ -1249,6 +1332,7 @@ def api_detect_training_start():
 
     training['parameters'] = {
         'folder_name': folder_name,
+        'preferred_task': preferred_task,
         'model': chosen_model,
         'epochs': max(1, _pick_int('epochs', 100)),
         'imgsz': max(32, _pick_int('imgsz', 640)),
@@ -1401,15 +1485,17 @@ def _resolve_latest_train_run_dir(yolo_dir: Path, save_dir_hint: str = '', folde
     search_roots = []
     if folder_hint:
         try:
-            f_dir = _safe_child_path(yolo_resolved, folder_hint) / 'model'
+            _, resolved_folder = _resolve_training_dataset_path(yolo_resolved, folder_hint)
+            f_dir = resolved_folder / 'model'
             if f_dir.is_dir():
                 search_roots.append(f_dir)
         except ValueError:
             pass
     if yolo_resolved.is_dir():
-        for p in yolo_resolved.glob('*/model'):
-            if p.is_dir() and p not in search_roots:
-                search_roots.append(p)
+        for pattern in ('*/*/model', '*/model'):
+            for p in yolo_resolved.glob(pattern):
+                if p.is_dir() and p not in search_roots:
+                    search_roots.append(p)
 
     candidates = []
     for root in search_roots:

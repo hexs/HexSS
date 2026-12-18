@@ -10,7 +10,7 @@ from hexss.pyconfig import Config
 DEFAULT_LABELER_DIR = Path(hexss.hexss_dir) / 'labeler'
 USER_CONFIG_PATH = DEFAULT_LABELER_DIR / 'config.py'
 DEFAULT_MEDIA_DIR = DEFAULT_LABELER_DIR / 'media_source'
-DEFAULT_YOLO_DIR = DEFAULT_LABELER_DIR / 'YOLO_detect'
+DEFAULT_YOLO_DIR = DEFAULT_LABELER_DIR / 'yolo'
 
 
 def get_default_user_config_path() -> Path:
@@ -22,7 +22,8 @@ def ensure_config_defaults(cfg: Config) -> Config:
     """Populate missing default values on `cfg` using `hexss.pyconfig.Config` attribute assignment."""
     base_labeler_dir = Path(hexss.hexss_dir) / 'labeler'
     default_media_str = str(base_labeler_dir / 'media_source')
-    default_yolo_str = str(base_labeler_dir / 'YOLO_detect')
+    legacy_yolo_str = str(base_labeler_dir / 'YOLO_detect')
+    default_yolo_str = str(base_labeler_dir / 'yolo')
     legacy_ds = cfg.data_store if isinstance(cfg.data_store, dict) else {}
 
     if cfg.ipv4 is None: cfg.ipv4 = '0.0.0.0'
@@ -31,7 +32,12 @@ def ensure_config_defaults(cfg: Config) -> Config:
     if cfg.debug is None: cfg.debug = True
 
     if cfg.media_dir is None: cfg.media_dir = str(legacy_ds.get('media_dir') or default_media_str)
-    if cfg.yolo_dir is None: cfg.yolo_dir = str(legacy_ds.get('yolo_dir') or default_yolo_str)
+    if cfg.yolo_dir is None or str(cfg.yolo_dir) == legacy_yolo_str:
+        legacy_ds_yolo = legacy_ds.get('yolo_dir')
+        if legacy_ds_yolo and str(legacy_ds_yolo) != legacy_yolo_str:
+            cfg.yolo_dir = str(legacy_ds_yolo)
+        else:
+            cfg.yolo_dir = default_yolo_str
     if cfg.recent_media_dirs is None: cfg.recent_media_dirs = [str(cfg.media_dir)]
 
     if cfg.allow_remote_dir_change is None: cfg.allow_remote_dir_change = False
@@ -135,8 +141,8 @@ def build_runtime_data_store(
             'status': 'idle',
             'threading': None,
             'parameters': {
-                'folder_name': 'export_result',
-                'output_path': resolved_yolo / 'export_result',
+                'folder_name': 'detect/export_result',
+                'output_path': resolved_yolo / 'detect' / 'export_result',
                 'all': False,
                 'input_path': '',
                 'valid_ratio': resolved_valid_ratio,
@@ -168,7 +174,7 @@ def build_runtime_data_store(
                 'best_map50': None,
             },
             'parameters': {
-                'folder_name': 'export_result',
+                'folder_name': 'detect/export_result',
                 'model': resolved_pred_model,
                 'epochs': 100,
                 'imgsz': resolved_pred_imgsz,

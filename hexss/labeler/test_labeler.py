@@ -59,7 +59,7 @@ class TestDrawApp2(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.media_dir = self.root / 'media_source'
-        self.yolo_dir = self.root / 'YOLO_detect'
+        self.yolo_dir = self.root / 'yolo'
         self.media_dir.mkdir(parents=True)
 
         # Valid image dir with mixed extensions and numeric names
@@ -308,7 +308,7 @@ class TestDrawApp2(unittest.TestCase):
         })
         self.assertEqual(res.status_code, 200)
 
-        # Export using folder_name
+        # Export using folder_name -> yolo/detect/exp_test
         res = client.post('/api/detect/export_dataset/start', json={
             'folder_name': 'exp_test',
             'all': False,
@@ -320,7 +320,78 @@ class TestDrawApp2(unittest.TestCase):
                 break
             time.sleep(0.05)
         self.assertEqual(app.config['data']['export_dataset']['status'], 'completed')
-        self.assertTrue((self.yolo_dir / 'exp_test' / 'config.json').exists())
+        self.assertEqual(app.config['data']['export_dataset']['parameters']['folder_name'], 'detect/exp_test')
+        self.assertTrue((self.yolo_dir / 'detect' / 'exp_test' / 'config.json').exists())
+
+        # Export same folder_name with Isolate Objects -> yolo/classify/exp_test (does not overwrite detect)
+        res = client.post('/api/detect/export_dataset/start', json={
+            'folder_name': 'exp_test',
+            'all': False,
+            'source': 'cam.v2',
+            'preprocessing': {'enabled': True, 'isolate_objects': {'enabled': True, 'padding_percent': 10}},
+        })
+        self.assertEqual(res.status_code, 200)
+        for _ in range(40):
+            if app.config['data']['export_dataset']['status'] in ('completed', 'error'):
+                break
+            time.sleep(0.05)
+        self.assertEqual(app.config['data']['export_dataset']['status'], 'completed')
+        self.assertEqual(app.config['data']['export_dataset']['parameters']['folder_name'], 'classify/exp_test')
+        self.assertTrue((self.yolo_dir / 'detect' / 'exp_test' / 'config.json').exists())
+        self.assertTrue((self.yolo_dir / 'classify' / 'exp_test' / 'config.json').exists())
+
+        cfg_res = client.get('/api/detect/config')
+        self.assertEqual(cfg_res.status_code, 200)
+        ds_names = {d['name']: d['task'] for d in cfg_res.get_json()['datasets']}
+        self.assertEqual(ds_names.get('detect/exp_test'), 'detect')
+        self.assertEqual(ds_names.get('classify/exp_test'), 'classify')
+
+        # Reject invalid/traversal export folder names
+        bad_exp = client.post('/api/detect/export_dataset/start', json={'folder_name': 'other/exp_test'})
+        self.assertEqual(bad_exp.status_code, 400)
+
+        # Training resolves detect vs classify task directories & passes expected yolo CLI args
+        recorded_cmds = []
+
+        class _FakeProc:
+            def __init__(self):
+                self.stdout = io.StringIO('')
+                self.pid = 12345
+
+            def wait(self):
+                return 0
+
+            def poll(self):
+                return 0
+
+        def _fake_popen(cmd, *args, **kwargs):
+            recorded_cmds.append(cmd)
+            return _FakeProc()
+
+        with patch('hexss.labeler.app.subprocess.Popen', side_effect=_fake_popen):
+            t_cls = client.post('/api/detect/training/start', json={'folder_name': 'exp_test', 'task': 'classify'})
+            self.assertEqual(t_cls.status_code, 200)
+            for _ in range(40):
+                if app.config['data']['training']['status'] in ('completed', 'error'):
+                    break
+                time.sleep(0.05)
+            self.assertEqual(app.config['data']['training']['status'], 'completed')
+
+            t_det = client.post('/api/detect/training/start', json={'folder_name': 'detect/exp_test'})
+            self.assertEqual(t_det.status_code, 200)
+            for _ in range(40):
+                if app.config['data']['training']['status'] in ('completed', 'error'):
+                    break
+                time.sleep(0.05)
+            self.assertEqual(app.config['data']['training']['status'], 'completed')
+
+        self.assertEqual(len(recorded_cmds), 2)
+        self.assertEqual(recorded_cmds[0][:3], ['yolo', 'classify', 'train'])
+        self.assertIn('model=yolo11m-cls.pt', recorded_cmds[0])
+        self.assertTrue(any(arg.endswith('/classify/exp_test/datasets') for arg in recorded_cmds[0]))
+        self.assertTrue(any(arg.endswith('/classify/exp_test/model') for arg in recorded_cmds[0]))
+        self.assertEqual(recorded_cmds[1][:3], ['yolo', 'detect', 'train'])
+        self.assertTrue(any(arg.endswith('/detect/exp_test/model') for arg in recorded_cmds[1]))
 
         # Training error on missing dataset sets training['status'] == 'error'
         res = client.post('/api/detect/training/start', json={'folder_name': 'does_not_exist'})
@@ -497,7 +568,7 @@ class TestDrawApp2(unittest.TestCase):
 
     def test_workspace_switch_config_persistence_and_upload(self):
         self.assertEqual(DEFAULT_MEDIA_DIR, Path(hexss.hexss_dir) / 'labeler' / 'media_source')
-        self.assertEqual(DEFAULT_YOLO_DIR, Path(hexss.hexss_dir) / 'labeler' / 'YOLO_detect')
+        self.assertEqual(DEFAULT_YOLO_DIR, Path(hexss.hexss_dir) / 'labeler' / 'yolo')
 
         cfg_path = self.root / 'labeler' / 'config.py'
         cfg = Config(cfg_path)
@@ -679,6 +750,12 @@ class TestDrawApp2(unittest.TestCase):
             migrated_rt = build_runtime_data_store(cfg=migrated_cfg)
             self.assertEqual(migrated_rt['media_dir'], legacy_media)
             self.assertEqual(migrated_rt['export_workers'], 4)
+
+            # 3. Old default `YOLO_detect` path upgrades automatically to `yolo`
+            old_default_yolo = fake_hexss_dir / 'labeler' / 'YOLO_detect'
+            cfg.yolo_dir = str(old_default_yolo)
+            upgraded_cfg = load_user_config()
+            self.assertEqual(Path(upgraded_cfg.yolo_dir), fake_hexss_dir / 'labeler' / 'yolo')
 
     def test_augmentation_exact_and_affine_math(self):
         from hexss.labeler import augmentation as aug

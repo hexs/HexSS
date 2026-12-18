@@ -585,6 +585,7 @@ const progressBar = document.getElementById('export-bar');
 const progressPercent = document.getElementById('export-percent');
 const statusText = document.getElementById('export-status-text');
 const folderNameInput = document.getElementById('outputFolderName');
+const exportPathHint = document.getElementById('export-path-hint');
 
 const btnAugSettings = document.getElementById('btn-aug-settings');
 const augSummaryText = document.getElementById('aug-summary-text');
@@ -756,6 +757,23 @@ function summarizePreprocessShort(pre) {
     return tags.join('+');
 }
 
+function getActiveExportTask() {
+    const pre = exportSettings?.preprocessing;
+    return (pre?.enabled && pre?.isolate_objects?.enabled) ? 'classify' : 'detect';
+}
+
+function stripTaskPrefix(folderName) {
+    return String(folderName || '').trim().replace(/\\/g, '/').replace(/^(detect|classify)\//, '');
+}
+
+function updateExportPathHint() {
+    if (!exportPathHint) return;
+    const task = getActiveExportTask();
+    const leaf = stripTaskPrefix(folderNameInput?.value) || 'export_result';
+    exportPathHint.textContent = `→ yolo/${task}/${leaf}/datasets`;
+    exportPathHint.style.color = task === 'classify' ? '#c99cff' : '#8f9aa3';
+}
+
 function updateAugTriggerBadge() {
     if (!btnAugSettings || !augSummaryText) return;
     const pre = exportSettings.preprocessing;
@@ -770,6 +788,11 @@ function updateAugTriggerBadge() {
     const prePart = preLabel ? `Pre: ${preLabel}` : 'Pre: OFF';
     const augPart = augOn ? `Aug: +${aug.outputs_per_example}x` : `Val ${Math.round(exportSettings.validRatio * 100)}%`;
     augSummaryText.textContent = `${prePart} | ${augPart}`;
+    updateExportPathHint();
+}
+
+if (folderNameInput) {
+    folderNameInput.addEventListener('input', updateExportPathHint);
 }
 
 function clampRangePair(aRaw, bRaw) {
@@ -1123,19 +1146,19 @@ let exportEventSource = null;
 async function handleExport(isAll) {
     const label = isAll ? 'ALL media sources' : 'CURRENT media source';
     const pre = exportSettings.preprocessing;
+    const task = getActiveExportTask();
     const preSummary = summarizePreprocessShort(pre);
-    const taskLabel = pre?.enabled && pre?.isolate_objects?.enabled
+    const taskLabel = task === 'classify'
         ? 'YOLO Classification dataset (Isolate Objects)'
         : 'YOLO Detection dataset';
+    const folderName = stripTaskPrefix(folderNameInput.value) || 'export_result';
     const preNote = preSummary ? `\nPreprocessing: ${preSummary}` : '\nPreprocessing: OFF';
     const aug = exportSettings.augmentation;
     const activeCount = countActiveAugTransforms(aug);
     const augNote = (aug.enabled && activeCount > 0)
         ? `\nAugmentation: ON (+${aug.outputs_per_example}x per train patch, ${activeCount} transform groups)`
         : '\nAugmentation: OFF';
-    if (!confirm(`Start converting ${label} to ${taskLabel}?${preNote}${augNote}`)) return;
-
-    const folderName = folderNameInput.value.trim() || 'export_result';
+    if (!confirm(`Start converting ${label} to ${taskLabel}?\nTarget: yolo/${task}/${folderName}/datasets${preNote}${augNote}`)) return;
 
     setExportUIState('running');
     statusText.innerText = 'Initializing...';
@@ -1378,7 +1401,18 @@ function populateDatasetSelector(datasets, preferredFolder) {
     cachedExportDatasets = Array.isArray(datasets) ? datasets : [];
     if (!inpDatasetSelect) return;
 
-    const currentTyped = (preferredFolder || folderNameInput?.value || 'export_result').trim() || 'export_result';
+    const activeTask = getActiveExportTask();
+    const rawPreferred = (preferredFolder || folderNameInput?.value || 'export_result').trim() || 'export_result';
+    let currentTyped = rawPreferred;
+    if (!/^(detect|classify)\//.test(rawPreferred)) {
+        const preferredCandidate = `${activeTask}/${rawPreferred}`;
+        if (cachedExportDatasets.some(d => d.name === preferredCandidate)) {
+            currentTyped = preferredCandidate;
+        } else {
+            const fallbackMatch = cachedExportDatasets.find(d => d.leaf_name === rawPreferred || d.name.endsWith(`/${rawPreferred}`));
+            currentTyped = fallbackMatch ? fallbackMatch.name : preferredCandidate;
+        }
+    }
     inpDatasetSelect.innerHTML = '';
 
     const seen = new Set();
@@ -1531,17 +1565,21 @@ async function persistTrainingSettings() {
         throw new Error(res.message || 'Failed to save configuration');
     }
     if (folderNameInput && payload.folder_name) {
-        folderNameInput.value = payload.folder_name;
+        folderNameInput.value = stripTaskPrefix(payload.folder_name);
+        updateExportPathHint();
     }
     updateTrainSummaryBadge(payload);
     return payload;
 }
 
 async function triggerStartTraining(customPayload = null, skipConfirm = false) {
+    const activeTask = getActiveExportTask();
+    const leafFolder = stripTaskPrefix(folderNameInput?.value) || 'export_result';
     const payload = customPayload || {
-        folder_name: folderNameInput?.value.trim() || 'export_result',
+        folder_name: leafFolder,
+        task: activeTask,
     };
-    const folderName = payload.folder_name || 'export_result';
+    const folderName = payload.folder_name || `${activeTask}/${leafFolder}`;
     if (!skipConfirm && !confirm(`Start YOLO Training using dataset "${folderName}"?`)) return;
 
     setTrainUIState('running');
@@ -1576,7 +1614,8 @@ if (btnCfgRefresh) {
 if (inpDatasetSelect) {
     inpDatasetSelect.addEventListener('change', () => {
         if (folderNameInput && inpDatasetSelect.value) {
-            folderNameInput.value = inpDatasetSelect.value;
+            folderNameInput.value = stripTaskPrefix(inpDatasetSelect.value);
+            updateExportPathHint();
         }
         renderDatasetInspectorCard();
         updateCliPreview();
@@ -2720,7 +2759,7 @@ async function loadWorkspaceInfo() {
         if (info.status !== 'success') return;
         if (dom.workspacePathText) {
             dom.workspacePathText.textContent = info.media_dir;
-            dom.workspacePathText.title = `media_source: ${info.media_dir}\nYOLO_detect: ${info.yolo_dir}`;
+            dom.workspacePathText.title = `media_source: ${info.media_dir}\nyolo: ${info.yolo_dir}`;
         }
         if (dom.btnWorkspace) {
             dom.btnWorkspace.disabled = !info.can_change_dir;
@@ -3115,7 +3154,10 @@ async function syncBackgroundJobsOnLoad() {
         let anyRunning = false;
 
         const exp = snap.export_dataset || {};
-        if (exp.folder_name && folderNameInput) folderNameInput.value = exp.folder_name;
+        if (exp.folder_name && folderNameInput) {
+            folderNameInput.value = stripTaskPrefix(exp.folder_name);
+            updateExportPathHint();
+        }
         if (exp.status === 'running') {
             anyRunning = true;
             setExportUIState('running');

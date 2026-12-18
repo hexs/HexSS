@@ -14,10 +14,13 @@ import numpy as np
 import hexss
 from hexss.labeler import detect_predict
 from hexss.labeler.app import app, switch_media_dir
-from hexss.labeler.config import (
+from hexss.labeler.runtime import (
     DEFAULT_MEDIA_DIR,
     DEFAULT_YOLO_DIR,
+    USER_CONFIG_PATH,
     build_runtime_data_store,
+    get_default_user_config_path,
+    load_user_config,
 )
 from hexss.labeler.export_dataset import convert_to_detection_datasets
 from hexss.labeler.media_dataset import (
@@ -497,16 +500,15 @@ class TestDrawApp2(unittest.TestCase):
         self.assertEqual(DEFAULT_YOLO_DIR, Path(hexss.hexss_dir) / 'labeler' / 'YOLO_detect')
 
         cfg_path = self.root / 'labeler' / 'config.py'
-        cfg = Config(cfg_path, f"""
-ipv4 = '0.0.0.0'
-port = 2003
-open_browser = False
-media_dir = {str(self.media_dir)!r}
-yolo_dir = {str(self.yolo_dir)!r}
-recent_media_dirs = [{str(self.media_dir)!r}]
-allow_remote_dir_change = False
-max_upload_mb = 2048
-""")
+        cfg = Config(cfg_path)
+        if cfg.ipv4 is None: cfg.ipv4 = '0.0.0.0'
+        if cfg.port is None: cfg.port = 2003
+        if cfg.open_browser is None: cfg.open_browser = False
+        if cfg.media_dir is None: cfg.media_dir = str(self.media_dir)
+        if cfg.yolo_dir is None: cfg.yolo_dir = str(self.yolo_dir)
+        if cfg.recent_media_dirs is None: cfg.recent_media_dirs = [str(self.media_dir)]
+        if cfg.allow_remote_dir_change is None: cfg.allow_remote_dir_change = False
+        if cfg.max_upload_mb is None: cfg.max_upload_mb = 2048
         runtime = build_runtime_data_store(
             media_dir=self.media_dir,
             yolo_dir=self.yolo_dir,
@@ -610,6 +612,73 @@ max_upload_mb = 2048
 
         # Switch back so cleanup releases everything cleanly
         switch_media_dir(runtime, self.media_dir)
+
+    def test_user_pyconfig_in_hexss_dir_migration_and_defaults(self):
+        # Ensure legacy `hexss/labeler/config.py` is no longer kept inside source tree
+        pkg_dir = Path(detect_predict.__file__).resolve().parent
+        self.assertFalse((pkg_dir / 'config.py').exists())
+        self.assertEqual(USER_CONFIG_PATH, Path(hexss.hexss_dir) / 'labeler' / 'config.py')
+
+        fake_hexss_dir = self.root / 'appdata_hexss'
+        with patch.object(hexss, 'hexss_dir', fake_hexss_dir):
+            expected_cfg_path = fake_hexss_dir / 'labeler' / 'config.py'
+            self.assertEqual(get_default_user_config_path(), expected_cfg_path)
+
+            # 1. Fresh config generation in `hexss.hexss_dir / 'labeler/config.py'`
+            cfg = load_user_config()
+            self.assertTrue(expected_cfg_path.is_file())
+            self.assertEqual(cfg.ipv4, '0.0.0.0')
+            self.assertEqual(cfg.port, 2003)
+            self.assertIs(cfg.open_browser, True)
+            self.assertIs(cfg.debug, True)
+            self.assertEqual(cfg.export_workers, 4)
+            self.assertAlmostEqual(float(cfg.default_valid_ratio), 0.2)
+            self.assertEqual(cfg.default_predict_model, 'yolo11m.pt')
+
+            # User edits persist across reloads
+            cfg.port = 2099
+            cfg.export_workers = 6
+            cfg.default_predict_model = 'yolo11n.pt'
+            cfg.default_predict_conf = 0.35
+            cfg.default_predict_imgsz = 512
+
+            reloaded = load_user_config()
+            self.assertEqual(reloaded.port, 2099)
+            self.assertEqual(reloaded.export_workers, 6)
+            self.assertEqual(reloaded.default_predict_model, 'yolo11n.pt')
+
+            runtime = build_runtime_data_store(cfg=reloaded)
+            self.assertEqual(runtime['export_workers'], 6)
+            self.assertEqual(runtime['export_dataset']['parameters']['workers'], 6)
+            self.assertEqual(runtime['default_predict_model'], 'yolo11n.pt')
+            self.assertAlmostEqual(runtime['default_predict_conf'], 0.35)
+            self.assertEqual(runtime['default_predict_imgsz'], 512)
+            self.assertEqual(runtime['predict']['parameters']['model'], 'yolo11n.pt')
+
+            app.config['data'] = runtime
+            client = app.test_client()
+            ws_info = client.get('/api/workspace/info').get_json()
+            self.assertEqual(ws_info['status'], 'success')
+            self.assertEqual(Path(ws_info['config_path']), expected_cfg_path)
+
+            # 2. Legacy partial config.py preserves user values & migrates legacy `data_store`
+            legacy_cfg_path = self.root / 'legacy_hexss' / 'labeler' / 'config.py'
+            legacy_cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            legacy_media = self.root / 'legacy_media_src'
+            legacy_cfg_path.write_text(
+                f"ipv4 = '127.0.0.1'\n"
+                f"port = 2055\n"
+                f"open_browser = False\n"
+                f"data_store = {{'media_dir': {str(legacy_media)!r}}}\n",
+                encoding='utf-8',
+            )
+            migrated_cfg = load_user_config(legacy_cfg_path)
+            self.assertEqual(migrated_cfg.ipv4, '127.0.0.1')
+            self.assertEqual(migrated_cfg.port, 2055)
+            self.assertIs(migrated_cfg.open_browser, False)
+            migrated_rt = build_runtime_data_store(cfg=migrated_cfg)
+            self.assertEqual(migrated_rt['media_dir'], legacy_media)
+            self.assertEqual(migrated_rt['export_workers'], 4)
 
     def test_augmentation_exact_and_affine_math(self):
         from hexss.labeler import augmentation as aug

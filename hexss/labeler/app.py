@@ -17,12 +17,15 @@ import numpy as np
 from flask import Flask, Response, jsonify, render_template, request, send_file
 
 import hexss.path
-from hexss.labeler.config import (
+from hexss.labeler.runtime import (
     DEFAULT_LABELER_DIR,
     DEFAULT_MEDIA_DIR,
     DEFAULT_YOLO_DIR,
+    USER_CONFIG_PATH,
     build_runtime_data_store,
     data_store as default_data_store,
+    get_default_user_config_path,
+    load_user_config,
 )
 from hexss.labeler.detect_predict import (
     STANDARD_CLS_MODELS,
@@ -954,7 +957,12 @@ def api_detect_export_dataset_start():
     except ValueError as e:
         return jsonify({'status': 'error', 'message': str(e)}), 400
 
-    valid_ratio = max(0.0, min(0.95, float(req.get('valid_ratio', 0.2))))
+    default_val_ratio = float(data_store.get('default_valid_ratio', 0.2))
+    default_workers = int(data_store.get('export_workers', 4))
+    raw_val_ratio = req.get('valid_ratio')
+    raw_workers = req.get('workers')
+
+    valid_ratio = max(0.0, min(0.95, float(default_val_ratio if raw_val_ratio is None else raw_val_ratio)))
     pre_cfg = sanitize_preprocess_config(req.get('preprocessing'))
     aug_cfg = sanitize_aug_config(req.get('augmentation'))
 
@@ -969,7 +977,7 @@ def api_detect_export_dataset_start():
         'all': is_all,
         'input_path': source,
         'valid_ratio': valid_ratio,
-        'workers': int(req.get('workers', 4)),
+        'workers': max(1, int(default_workers if raw_workers is None else raw_workers)),
         'preprocessing': pre_cfg,
         'augmentation': aug_cfg,
     }
@@ -1559,7 +1567,11 @@ def api_detect_predict_start():
         return jsonify({'status': 'error', 'message': 'No media loaded'}), 400
 
     yolo_dir = _get_yolo_dir(data_store)
-    raw_model_name = req.get('model') or 'yolo11m.pt'
+    default_pred_model = str(data_store.get('default_predict_model') or 'yolo11m.pt')
+    default_pred_conf = float(data_store.get('default_predict_conf', 0.5))
+    default_pred_imgsz = int(data_store.get('default_predict_imgsz', 640))
+
+    raw_model_name = req.get('model') or default_pred_model
     try:
         model_path = resolve_model_path(raw_model_name, yolo_dir)
     except (ValueError, FileNotFoundError) as e:
@@ -1570,8 +1582,10 @@ def api_detect_predict_start():
     if mode not in ('frame', 'all'):
         return jsonify({'status': 'error', 'message': f"Invalid predict mode: {mode!r}"}), 400
 
-    conf = max(0.01, min(1.0, float(req.get('conf', 0.5))))
-    imgsz = max(32, int(req.get('imgsz', 640)))
+    raw_conf = req.get('conf')
+    raw_imgsz = req.get('imgsz')
+    conf = max(0.01, min(1.0, float(default_pred_conf if raw_conf is None else raw_conf)))
+    imgsz = max(32, int(default_pred_imgsz if raw_imgsz is None else raw_imgsz))
     frame_key = req.get('frame_key')
     overwrite = bool(req.get('overwrite', mode == 'frame'))
 
@@ -1833,8 +1847,10 @@ def api_workspace_info():
     data_store = app.config['data']
     media_dir = Path(data_store['media_dir']).resolve()
     yolo_dir = _get_yolo_dir(data_store)
+    cfg_file = data_store.get('config_path') or get_default_user_config_path()
     return jsonify({
         'status': 'success',
+        'config_path': str(cfg_file),
         'media_dir': str(media_dir),
         'yolo_dir': str(yolo_dir),
         'recent_media_dirs': list(data_store.get('recent_media_dirs', [str(media_dir)])),
@@ -2049,41 +2065,21 @@ def api_media_upload():
     })
 
 
-def run(host: Optional[str] = None, port: Optional[int] = None):
-    from hexss.pyconfig import Config
-
-    default_media_str = str(DEFAULT_MEDIA_DIR)
-    default_yolo_str = str(DEFAULT_YOLO_DIR)
-
-    cfg = Config(hexss.hexss_dir / 'labeler/config.py', f'''
-ipv4 = '0.0.0.0'
-port = 2003
-open_browser = True
-media_dir = {default_media_str!r}
-yolo_dir = {default_yolo_str!r}
-recent_media_dirs = [{default_media_str!r}]
-allow_remote_dir_change = False
-max_upload_mb = 2048
-''')
-
-    legacy_ds = cfg.data_store if isinstance(cfg.data_store, dict) else {}
-    raw_media_dir = getattr(cfg, 'media_dir', None) or legacy_ds.get('media_dir') or default_media_str
-    raw_yolo_dir = getattr(cfg, 'yolo_dir', None) or legacy_ds.get('yolo_dir') or default_yolo_str
-    recent_dirs = getattr(cfg, 'recent_media_dirs', None) or [str(raw_media_dir)]
-    allow_remote = bool(getattr(cfg, 'allow_remote_dir_change', False))
-    max_upload_mb = int(getattr(cfg, 'max_upload_mb', 2048) or 2048)
-
-    runtime_data = build_runtime_data_store(
-        media_dir=raw_media_dir,
-        yolo_dir=raw_yolo_dir,
-        recent_media_dirs=recent_dirs,
-        allow_remote_dir_change=allow_remote,
-        max_upload_mb=max_upload_mb,
-        cfg=cfg,
-    )
+def run(
+        host: Optional[str] = None,
+        port: Optional[int] = None,
+        debug: Optional[bool] = None,
+        config_path: Optional[Path | str] = None,
+):
+    resolved_cfg_path = Path(config_path) if config_path is not None else get_default_user_config_path()
+    cfg = load_user_config(resolved_cfg_path)
+    print(cfg)
+    runtime_data = build_runtime_data_store(cfg=cfg, config_path=resolved_cfg_path)
 
     host = host or cfg.ipv4 or '0.0.0.0'
     port = int(port or cfg.port or 2003)
+    use_debug = bool(cfg.debug) if debug is None else bool(debug)
+    max_upload_mb = int(runtime_data.get('max_upload_mb', 2048) or 2048)
 
     if cfg.open_browser is True:
         from hexss.network import open_url
@@ -2097,12 +2093,14 @@ max_upload_mb = 2048
     app.config['data'] = runtime_data
 
     pprint({
+        'config_path': str(resolved_cfg_path),
         'media_dir': str(runtime_data['media_dir']),
         'yolo_dir': str(runtime_data['yolo_dir']),
         'host': host,
         'port': port,
+        'debug': use_debug,
     })
-    app.run(host=host, port=port, debug=True, use_reloader=False, threaded=True)
+    app.run(host=host, port=port, debug=use_debug, use_reloader=False, threaded=True)
 
 
 if __name__ == '__main__':

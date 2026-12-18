@@ -1110,7 +1110,7 @@ input[type=range]::-moz-range-thumb {
 }
 
 .train-logs-modal-content {
-    width: 920px;
+    width: 1200px;
     max-width: 95vw;
     height: 84vh;
 }

@@ -2,6 +2,7 @@ import json
 import time
 import hexss
 from hexss.constants import *
+from hexss.network import get_local_ipv4_hosts
 
 try:
     from flask import Flask, render_template, request, jsonify, Response
@@ -49,7 +50,7 @@ def run_server(manager, host='0.0.0.0', port=2000):
         print(f'🌐 {CYAN}Web Monitor started at: http://{host}:{port}{END}')
     else:
         print(f'🌐 {CYAN}Web Monitor started at:{END}')
-        for _host in hexss.network.get_local_ipv4_hosts():
+        for _host in get_local_ipv4_hosts():
             print(f'http://{_host}:{port}')
 
     serve(app, host=host, port=port)

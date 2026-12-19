@@ -14,6 +14,7 @@ import hexss
 from hexss.constants import *
 from hexss.path import get_hexss_dir
 from hexss.pyconfig import Config
+from hexss.network import get_local_ipv4_hosts
 
 hexss.check_packages('numpy', 'opencv-python', 'Flask', auto_install=True, venv_only=False)
 if hasattr(sys.stdout, 'reconfigure'):
@@ -144,7 +145,7 @@ def run(host: Optional[str] = None, port: Optional[int] = None, background: bool
         txt += f'🌐 {CYAN}Camera server started at: http://{host}:{port}{END}\n'
     else:
         txt += f'🌐 {CYAN}Camera server started at:{END}\n'
-        for _host in hexss.network.get_local_ipv4_hosts():
+        for _host in get_local_ipv4_hosts():
             txt += f'http://{_host}:{port}\n'
 
     if background:

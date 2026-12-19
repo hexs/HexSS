@@ -10,6 +10,7 @@ $(document).ready(function () {
     let listReq = null;                        // request รายการไฟล์ที่กำลังรอ (ไว้ abort ตัวเก่า)
 
     let items = [];                            // รายการล่าสุดจาก server (ก่อน filter/sort)
+    let homeSections = null;                   // รายการแบ่งหมวดสำหรับหน้า Home (Drives / Quick Access)
     let itemsByPath = new Map();
     let visiblePaths = [];                     // path ของแถวที่เลือกได้ ตามลำดับที่เห็น (หลัง filter/sort)
     let selected = new Set();                  // path ที่เลือกอยู่ (เป็น subset ของ visiblePaths เสมอ)
@@ -245,20 +246,37 @@ $(document).ready(function () {
     // ------------------------------------------------------------ rendering
     function renderBreadcrumbs() {
         const $bc = $('#breadcrumbs').empty();
+        $('<a class="crumb-link nav">').attr('href', pageUrl('')).attr('data-nav', '').text('Home').appendTo($bc);
         const crumbs = buildCrumbs(currentPath);
         const posixRoot = crumbs.length > 0 && crumbs[0].path === '/';
-        const homePath = posixRoot ? '/' : '';
-        const $home = $('<a class="crumb-link nav">').attr('href', pageUrl(homePath)).attr('data-nav', homePath)
-            .text('Home').appendTo($bc);
-        if (posixRoot && crumbs.length > 1) $home.attr('data-drop', '/');   // เป้าหมายการ drop ที่ root บน Linux
         crumbs.forEach((c, i) => {
-            if (posixRoot && i === 0) return;   // บน Linux Home คือ '/' อยู่แล้ว ไม่แสดง '/' ซ้ำ
+            if (posixRoot && i === 0) {
+                if (crumbs.length === 1) {
+                    $('<span class="separator">').text('/').appendTo($bc);
+                    $('<a class="crumb-link nav">').attr('href', pageUrl('/')).attr('data-nav', '/').text('Root').appendTo($bc);
+                }
+                return;   // ไม่แสดง '/' ซ้ำเป็น 'Home / / / home'
+            }
             $('<span class="separator">').text('/').appendTo($bc);
             const $a = $('<a class="crumb-link nav">').attr('href', pageUrl(c.path)).attr('data-nav', c.path)
                 .text(c.name);
             if (i < crumbs.length - 1) $a.attr('data-drop', c.path);   // เป้าหมายการ drop
             $a.appendTo($bc);
         });
+    }
+
+    function makeHomeRow(item, sectionId) {
+        const $row = $('<div class="file-row item-directory" role="row">').attr('data-nav', item.path);
+        $('<div class="col-check">').appendTo($row);
+        const $name = $('<div class="col-name">').appendTo($row);
+        $('<img class="item-icon">').attr('src', '/static/icon/folder.svg').attr('alt', '').attr('draggable', 'false').appendTo($name);
+        $('<span class="name">').text(item.name).appendTo($name);
+        const typeLabel = sectionId === 'drives' ? (item.drive_type || 'Drive') : 'Folder';
+        $('<div class="col-type">').text(typeLabel).appendTo($row);
+        $('<div class="col-size">').text('-').appendTo($row);
+        $('<div class="col-mtime">').text('').appendTo($row);
+        $('<div class="col-path">').attr('title', item.path).text(item.path).appendTo($row);
+        return $row;
     }
 
     function makeRow(opts) {
@@ -286,6 +304,7 @@ $(document).ready(function () {
         $('<div class="col-type">').text(opts.kind === 'up' ? 'Up' : opts.kind === 'dir' ? 'Folder' : 'File').appendTo($row);
         $('<div class="col-size">').text(opts.kind === 'file' ? formatSize(opts.size) : '-').appendTo($row);
         $('<div class="col-mtime">').text(selectable ? formatDate(opts.mtime) : '').appendTo($row);
+        $('<div class="col-path">').text('').appendTo($row);
 
         if (opts.kind === 'dir') $row.addClass('item-directory');
         if (opts.kind === 'file') $row.addClass('item-file');
@@ -324,6 +343,31 @@ $(document).ready(function () {
 
     function renderList() {
         const $body = $('#file-list-body').empty();
+        $('.file-list-container').toggleClass('is-home', !currentPath);
+
+        if (!currentPath && homeSections) {
+            visiblePaths = [];
+            selected = new Set();
+            anchorPath = null;
+            cursorPath = null;
+            let count = 0;
+            homeSections.forEach(sec => {
+                if (!sec.items || !sec.items.length) return;
+                $('<div class="home-section-header">').text(sec.title).appendTo($body);
+                sec.items.forEach(it => {
+                    $body.append(makeHomeRow(it, sec.id));
+                    count++;
+                });
+            });
+            if (count === 0) {
+                $body.append($('<div class="file-row">').append(
+                    $('<div class="col-name empty-note">').text('(empty)')
+                ));
+            }
+            updateSortIndicators();
+            syncSelectionUI();
+            return;
+        }
 
         if (currentPath) {
             const crumbs = buildCrumbs(currentPath);
@@ -375,13 +419,15 @@ $(document).ready(function () {
     function refresh(quiet) {
         quiet = (quiet === true);   // .done(refresh) ส่ง data เข้ามา ต้องเทียบ === true
         renderBreadcrumbs();
-        $('#toolbar').toggle(!!currentPath);   // หน้ารายชื่อไดร์ฟ: ไม่ต้องมีปุ่มอัปโหลด/สร้าง
+        $('#toolbar').toggle(!!currentPath);   // หน้า Home: ไม่ต้องมีปุ่มอัปโหลด/สร้าง
         $('#select-all').css('visibility', currentPath ? 'visible' : 'hidden');
+        $('.file-list-container').toggleClass('is-home', !currentPath);
         document.title = currentPath ? currentPath : 'File Manager';
         // พื้นที่รายการทั้งก้อน = เป้าหมาย drop ของโฟลเดอร์ปัจจุบัน (ไว้ลากมาวางจากอีกหน้าต่าง)
         if (currentPath) $('.file-list-container').attr('data-drop', currentPath);
         else $('.file-list-container').removeAttr('data-drop');
         if (!quiet) {
+            homeSections = null;
             $('#file-list-body').html('<div class="file-row"><div class="col-name empty-note">Loading...</div></div>');
         }
 
@@ -391,6 +437,7 @@ $(document).ready(function () {
             .done(function (data) {
                 if (data.success) {
                     lastGoodPath = reqPath;
+                    homeSections = (!reqPath && Array.isArray(data.sections)) ? data.sections : null;
                     setItems(data.children);
                 } else {
                     failLoad(data.error);
@@ -424,6 +471,7 @@ $(document).ready(function () {
 
     // ---- เรียงตามคอลัมน์ + ช่องกรองชื่อ
     $('.file-list-header').on('click', '[data-sort]', function () {
+        if (!currentPath) return;
         const key = $(this).attr('data-sort');
         if (sortKey === key) {
             sortDir = -sortDir;

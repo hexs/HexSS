@@ -418,6 +418,49 @@ body {
     cursor: pointer;
 }
 
+.col-path {
+    display: none;
+    flex: 0 1 320px;
+    min-width: 0;
+    color: var(--text-muted);
+    font-size: 13px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.file-list-container.is-home .col-size,
+.file-list-container.is-home .col-mtime {
+    display: none;
+}
+
+.file-list-container.is-home .col-path {
+    display: block;
+}
+
+.file-list-container.is-home .file-list-header .sortable {
+    cursor: default;
+}
+
+.file-list-container.is-home .file-list-header .sortable:hover {
+    color: var(--text-muted);
+}
+
+.file-list-container.is-home .sort-ind {
+    display: none;
+}
+
+.home-section-header {
+    padding: 8px 16px;
+    background: #f8fafc;
+    border-bottom: 1px solid var(--border-color);
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-muted);
+    text-transform: uppercase;
+    letter-spacing: 0.6px;
+}
+
 .col-mtime {
     width: 150px;
     color: var(--text-muted);
@@ -1073,8 +1116,16 @@ body {
     }
 
     .col-type,
-    .col-mtime {
+    .col-mtime,
+    .file-list-container.is-home .col-path {
         display: none;
+    }
+
+    .file-list-container.is-home .col-type {
+        display: block;
+        width: auto;
+        padding-left: 12px;
+        text-align: right;
     }
 
     .filter-input {

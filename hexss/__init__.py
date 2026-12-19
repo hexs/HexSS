@@ -32,7 +32,7 @@ def get_config(file_name):
     return config
 
 
-__version__ = '1.0.0'
+__version__ = '1.0.1'
 hostname = get_hostname()
 username = get_username()
 hexss_dir = get_hexss_dir()

@@ -250,10 +250,81 @@ def listdir():
         return jsonify({'success': False, 'error': str(e)})
 
 
+QUICK_ACCESS_NAMES = ('Desktop', 'Documents', 'Downloads', 'Music', 'Pictures', 'Videos')
+
+
+def _keep_linux_drive(entry: dict) -> bool:
+    """กรอง mount ระบบบน Linux ออก เหลือเฉพาะ /, network/removable/CD-DVD และ mount ใต้ /mnt, /media, /run/media"""
+    mount = (entry.get('path') or '').replace('\\', '/')
+    dtype = entry.get('type') or ''
+    if mount == '/' or dtype in ('Network', 'Removable', 'CD/DVD'):
+        return True
+    return mount.startswith(('/mnt/', '/media/', '/run/media/')) or mount in ('/mnt', '/media')
+
+
+def _home_sections():
+    """คืนข้อมูลหน้า Home แบ่งเป็น Drives และ Quick Access (รองรับทั้ง Windows และ Linux)"""
+    drives = []
+    try:
+        raw_drives = list_drives()
+    except OSError:
+        raw_drives = []
+
+    for entry in raw_drives:
+        if os.name != 'nt' and not _keep_linux_drive(entry):
+            continue
+        p = Path(entry['path'])
+        name = last_component(p) if os.name == 'nt' else entry['path']
+        drives.append({
+            'path': p.as_posix(),
+            'name': name,
+            'type': 'dir',
+            'drive_type': entry.get('type') or 'Unknown',
+            'size': None,
+            'mtime': None,
+        })
+
+    quick_access = []
+    try:
+        home = Path.home()
+    except Exception:
+        home = None
+    if home is not None and home.is_dir():
+        quick_access.append({
+            'path': home.as_posix(),
+            'name': 'Home',
+            'type': 'dir',
+            'size': None,
+            'mtime': None,
+        })
+        for folder_name in QUICK_ACCESS_NAMES:
+            target = home / folder_name
+            try:
+                exists = target.is_dir()
+            except OSError:
+                exists = False
+            if exists:
+                quick_access.append({
+                    'path': target.as_posix(),
+                    'name': folder_name,
+                    'type': 'dir',
+                    'size': None,
+                    'mtime': None,
+                })
+
+    sections = []
+    if drives:
+        sections.append({'id': 'drives', 'title': 'Drives', 'items': drives})
+    if quick_access:
+        sections.append({'id': 'quick_access', 'title': 'Quick Access', 'items': quick_access})
+    return sections
+
+
 @app.route('/api/iterdir')
 def api_path():
     """
-    /api/iterdir?p=          # รายชื่อไดร์ฟทั้งหมด (บน Linux/Mac จะเป็น '/')
+    /api/iterdir?p=          # หน้า Home: Drives + Quick Access (ทั้ง Windows และ Linux)
+    /api/iterdir?p=/         # Linux root
     /api/iterdir?p=//it      # UNC host root
     /api/iterdir?p=//it/s    # UNC share root
     /api/iterdir?p=C:/       # Local drive
@@ -262,18 +333,11 @@ def api_path():
     response = {'success': True, 'path': p, 'children': []}
 
     if p == '':
-        if os.name != 'nt':
-            p = '/'
-        else:
-            response['children'] = [
-                {
-                    'path': Path(entry['path']).as_posix(),
-                    'name': f"{last_component(Path(entry['path']))} <{entry['type']}>",
-                    'type': 'dir',
-                    'size': None,
-                } for entry in list_drives()
-            ]
-            return jsonify(response)
+        sections = _home_sections()
+        response['home'] = True
+        response['sections'] = sections
+        response['children'] = [it for sec in sections for it in sec['items']]
+        return jsonify(response)
 
     try:
         children = []

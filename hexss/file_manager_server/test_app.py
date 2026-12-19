@@ -449,3 +449,61 @@ def test_db_table_locked_by_writer_is_reported(env, dbfile):
         w.execute('ROLLBACK')
         w.close()
     assert env.c.get('/api/db/info', query_string={'p': dbfile}).status_code == 200
+
+
+# ------------------------------------------------------------------ home page (Drives + Quick Access)
+def test_root_serves_page_on_both_os(env, monkeypatch):
+    monkeypatch.setattr(A, 'PAGE', Path(__file__).with_name('templates') / 'file_manager.html')
+    for os_name in ('posix', 'nt'):
+        monkeypatch.setattr(A.os, 'name', os_name)
+        assert env.c.get('/').status_code == 200
+        assert env.c.get('/?p=%2F').status_code == 200
+
+
+def test_iterdir_home_linux_filters_mounts_and_quick_access(env, monkeypatch):
+    fake_home = env.tmp / 'fake_home'
+    (fake_home / 'Desktop').mkdir(parents=True)
+    (fake_home / 'Downloads').mkdir(parents=True)
+
+    monkeypatch.setattr(A, 'list_drives', lambda: [
+        {'path': '/', 'type': 'Fixed'},
+        {'path': '/boot', 'type': 'Fixed'},
+        {'path': '/boot/efi', 'type': 'Fixed'},
+        {'path': '/var/log', 'type': 'Fixed'},
+        {'path': '/mnt/nas', 'type': 'Network'},
+        {'path': '/media/usb', 'type': 'Removable'},
+    ])
+    monkeypatch.setattr(A.Path, 'home', classmethod(lambda cls: fake_home))
+    monkeypatch.setattr(A.os, 'name', 'posix')
+
+    j = env.c.get('/api/iterdir', query_string={'p': ''}).get_json()
+    assert j['success'] and j['home'] is True
+    by_id = {s['id']: s['items'] for s in j['sections']}
+    assert [(x['name'], x['drive_type']) for x in by_id['drives']] == [
+        ('/', 'Fixed'),
+        ('/mnt/nas', 'Network'),
+        ('/media/usb', 'Removable'),
+    ]
+    assert [x['name'] for x in by_id['quick_access']] == ['Home', 'Desktop', 'Downloads']
+    assert len(j['children']) == len(by_id['drives']) + len(by_id['quick_access'])
+
+
+def test_iterdir_home_windows_drives_and_quick_access(env, monkeypatch):
+    fake_home = env.tmp / 'win_home'
+    (fake_home / 'Documents').mkdir(parents=True)
+
+    monkeypatch.setattr(A, 'list_drives', lambda: [
+        {'path': 'C:\\', 'type': 'Fixed'},
+        {'path': 'Y:\\', 'type': 'Network'},
+    ])
+    monkeypatch.setattr(A.Path, 'home', classmethod(lambda cls: fake_home))
+    monkeypatch.setattr(A.os, 'name', 'nt')
+
+    j = env.c.get('/api/iterdir', query_string={'p': ''}).get_json()
+    assert j['success'] and j['home'] is True
+    by_id = {s['id']: s['items'] for s in j['sections']}
+    assert [(x['name'], x['drive_type']) for x in by_id['drives']] == [
+        ('C:\\', 'Fixed'),
+        ('Y:\\', 'Network'),
+    ]
+    assert [x['name'] for x in by_id['quick_access']] == ['Home', 'Documents']

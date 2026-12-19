@@ -245,9 +245,14 @@ $(document).ready(function () {
     // ------------------------------------------------------------ rendering
     function renderBreadcrumbs() {
         const $bc = $('#breadcrumbs').empty();
-        $('<a class="crumb-link nav">').attr('href', pageUrl('')).attr('data-nav', '').text('Home').appendTo($bc);
         const crumbs = buildCrumbs(currentPath);
+        const posixRoot = crumbs.length > 0 && crumbs[0].path === '/';
+        const homePath = posixRoot ? '/' : '';
+        const $home = $('<a class="crumb-link nav">').attr('href', pageUrl(homePath)).attr('data-nav', homePath)
+            .text('Home').appendTo($bc);
+        if (posixRoot && crumbs.length > 1) $home.attr('data-drop', '/');   // เป้าหมายการ drop ที่ root บน Linux
         crumbs.forEach((c, i) => {
+            if (posixRoot && i === 0) return;   // บน Linux Home คือ '/' อยู่แล้ว ไม่แสดง '/' ซ้ำ
             $('<span class="separator">').text('/').appendTo($bc);
             const $a = $('<a class="crumb-link nav">').attr('href', pageUrl(c.path)).attr('data-nav', c.path)
                 .text(c.name);

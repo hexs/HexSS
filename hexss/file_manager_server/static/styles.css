@@ -154,7 +154,7 @@ body {
 
 /* File List Container (Table-like) */
 .main-content {
-    padding: 0 24px 24px;
+    padding: 0 24px 80px;
 }
 
 .file-list-container {
@@ -241,7 +241,8 @@ body {
 }
 
 .file-row {
-    scroll-margin-top: 72px;   /* ไม่ให้ navbar ที่ sticky บังแถวตอนเลื่อนด้วยลูกศร */
+    scroll-margin-top: 72px;
+    scroll-margin-bottom: 80px;
 }
 
 /* Context Menu */
@@ -470,14 +471,22 @@ body {
 
 .selection-bar {
     display: none;
+    position: fixed;
+    left: 50%;
+    bottom: 20px;
+    transform: translateX(-50%);
+    z-index: 900;
     align-items: center;
+    justify-content: center;
+    flex-wrap: wrap;
     gap: 12px;
-    margin-top: 12px;
-    padding: 8px 12px;
+    max-width: calc(100vw - 32px);
+    padding: 8px 14px;
     font-size: 14px;
     background-color: #e0ecff;
     border: 1px solid #bfd6ff;
-    border-radius: 6px;
+    border-radius: 8px;
+    box-shadow: 0 8px 24px rgba(15, 23, 42, 0.16);
 }
 
 .selection-bar.visible {
@@ -1060,7 +1069,7 @@ body {
     }
 
     .main-content {
-        padding: 0 16px 16px;
+        padding: 0 16px 80px;
     }
 
     .col-type,

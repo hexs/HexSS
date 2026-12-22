@@ -857,6 +857,26 @@ def db_connect(path):
         conn.close()
 
 
+@contextlib.contextmanager
+def db_connect_rw(path):
+    """เปิดแบบอ่าน-เขียน (mode=rw) พร้อมตั้ง busy_timeout และ foreign_keys"""
+    if not os.access(path, os.W_OK):
+        raise DbError('Database file is read-only on disk', 403)
+    try:
+        conn = sqlite3.connect('file:' + urllib.request.pathname2url(path) + '?mode=rw', uri=True, timeout=5.0)
+        conn.text_factory = lambda b: b.decode('utf-8', 'replace')
+        conn.execute('PRAGMA busy_timeout = 5000')
+        conn.execute('PRAGMA foreign_keys = ON')
+    except sqlite3.Error as e:
+        low = str(e).lower()
+        code = 503 if ('locked' in low or 'busy' in low) else (403 if 'readonly' in low else 400)
+        raise DbError(db_msg(e), code)
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
 def db_deadline(conn, seconds):
     end = time.monotonic() + seconds
     conn.set_progress_handler(lambda: 1 if time.monotonic() > end else 0, 10000)  # คืน 1 = ตัดคำสั่ง
@@ -874,16 +894,81 @@ def db_columns(conn, table):
     names = [d[0] for d in conn.execute(f'SELECT * FROM {qt} LIMIT 0').description]
     meta = {}
     try:
-        for _cid, name, typ, notnull, dflt, pk, _hidden in conn.execute(f'PRAGMA table_xinfo({qt})'):
-            meta[name] = (typ, notnull, dflt, pk)
+        for _cid, name, typ, notnull, dflt, pk, hidden in conn.execute(f'PRAGMA table_xinfo({qt})'):
+            meta[name] = (typ, notnull, dflt, pk, int(hidden or 0))
     except sqlite3.Error:  # SQLite เก่า (<3.26) ไม่มี table_xinfo
         for _cid, name, typ, notnull, dflt, pk in conn.execute(f'PRAGMA table_info({qt})'):
-            meta[name] = (typ, notnull, dflt, pk)
+            meta[name] = (typ, notnull, dflt, pk, 0)
     out = []
     for n in names:
-        typ, notnull, dflt, pk = meta.get(n, ('', 0, None, 0))
-        out.append({'name': n, 'type': typ or '', 'notnull': bool(notnull), 'default': dflt, 'pk': int(pk or 0)})
+        typ, notnull, dflt, pk, hidden = meta.get(n, ('', 0, None, 0, 0))
+        out.append({'name': n, 'type': typ or '', 'notnull': bool(notnull), 'default': dflt,
+                    'pk': int(pk or 0), 'generated': hidden in (2, 3)})
     return out
+
+
+def db_row_locator(conn, table, kind, cols):
+    """หาวิธีอ้างอิงแถวสำหรับแก้ไข/ลบ: คืน (mode, key_info) ; mode = 'rowid' | 'pk' | None"""
+    if kind != 'table':
+        return None, None
+    qt = qident(table)
+    col_lower = {c['name'].lower() for c in cols}
+    for alias in ('_rowid_', 'rowid', 'oid'):
+        if alias not in col_lower:
+            try:
+                conn.execute(f'SELECT {alias} FROM {qt} LIMIT 0')
+                return 'rowid', alias
+            except sqlite3.Error:
+                pass
+    pks = [c['name'] for c in sorted((c for c in cols if c['pk'] > 0), key=lambda x: x['pk'])]
+    return ('pk', pks) if pks else (None, None)
+
+
+def _rk_where(mode, key_info, rk):
+    if mode == 'rowid':
+        if isinstance(rk, (bool, dict, list)) or rk is None:
+            raise DbError('Invalid row key')
+        try:
+            return f'{key_info} = ?', [int(rk)]
+        except (ValueError, TypeError):
+            raise DbError('Invalid rowid')
+    if mode == 'pk':
+        vals = rk if isinstance(rk, list) else [rk]
+        if len(vals) != len(key_info):
+            raise DbError('Primary key mismatch')
+        parts, params = [], []
+        for col, val in zip(key_info, vals):
+            if val is None:
+                parts.append(f'{qident(col)} IS NULL')
+            else:
+                parts.append(f'{qident(col)} = ?')
+                params.append(val)
+        return '(' + ' AND '.join(parts) + ')', params
+    raise DbError('Table is not editable (no rowid or primary key)')
+
+
+def _coerce_db_val(raw, col_type: str):
+    if raw is None:
+        return None
+    s = str(raw)
+    t = (col_type or '').upper()
+    if s == '' or 'CHAR' in t or 'CLOB' in t or 'TEXT' in t:
+        return s
+    if 'INT' in t:
+        try:
+            return int(s)
+        except ValueError:
+            return s
+    if any(k in t for k in ('REAL', 'FLOA', 'DOUB', 'NUM', 'DEC')):
+        try:
+            return int(s)
+        except ValueError:
+            try:
+                f = float(s)
+                return f if math.isfinite(f) else s
+            except ValueError:
+                return s
+    return s
 
 
 def db_val(v):
@@ -917,6 +1002,17 @@ def _db_authorizer(action, arg1, arg2, dbname, source):
     return sqlite3.SQLITE_DENY
 
 
+_DB_WRITE_SAFE_PRAGMAS = _DB_PRAGMA_ARG | _DB_PRAGMA_NOARG | {'foreign_keys', 'defer_foreign_keys', 'busy_timeout'}
+
+
+def _db_write_authorizer(action, arg1, arg2, dbname, source):
+    if action in (24, 25):  # บล็อก ATTACH / DETACH เสมอ กันทะลุไปแก้ไฟล์อื่นนอกพาร์ท
+        return sqlite3.SQLITE_DENY
+    if action == 19 and (arg1 or '').lower() not in _DB_WRITE_SAFE_PRAGMAS:
+        return sqlite3.SQLITE_DENY
+    return sqlite3.SQLITE_OK
+
+
 def _like(s: str) -> str:
     return '%' + s.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_') + '%'
 
@@ -932,7 +1028,7 @@ def db_info():
         tables = db_objects(conn)
         journal = conn.execute('PRAGMA journal_mode').fetchone()[0]
     return jsonify(success=True, tables=tables, size=os.path.getsize(path), journal_mode=journal,
-                   sqlite_version=sqlite3.sqlite_version)
+                   sqlite_version=sqlite3.sqlite_version, writable=bool(os.access(path, os.W_OK)))
 
 
 @app.route('/api/db/schema')
@@ -945,6 +1041,7 @@ def db_schema():
         if table not in kinds:
             raise DbError('Table not found', 404)
         cols = db_columns(conn, table)
+        loc_mode, _ = db_row_locator(conn, table, kinds[table], cols)
         row = conn.execute("SELECT sql FROM sqlite_master WHERE name = ? AND type IN ('table', 'view')",
                            (table,)).fetchone()
         indexes = []
@@ -953,7 +1050,7 @@ def db_schema():
                 icols = [x[2] for x in conn.execute(f'PRAGMA index_info({qident(r[1])})') if x[2] is not None]
                 indexes.append({'name': r[1], 'unique': bool(r[2]), 'columns': icols})
     return jsonify(success=True, kind=kinds[table], columns=cols, create_sql=(row[0] if row else '') or '',
-                   indexes=indexes)
+                   indexes=indexes, editable=(loc_mode is not None), row_key_mode=loc_mode)
 
 
 @app.route('/api/db/rows', methods=['POST'])
@@ -978,9 +1075,12 @@ def db_rows():
     q = (request.form.get('q') or '').strip()
 
     with db_connect(path) as conn:
-        if table not in {o['name'] for o in db_objects(conn)}:
+        kinds = {o['name']: o['type'] for o in db_objects(conn)}
+        if table not in kinds:
             raise DbError('Table not found', 404)
-        cols = [c['name'] for c in db_columns(conn, table)]
+        col_meta = db_columns(conn, table)
+        cols = [c['name'] for c in col_meta]
+        loc_mode, loc_info = db_row_locator(conn, table, kinds[table], col_meta)
         known = set(cols)
         where, args = [], []
         for f in filters:
@@ -1008,45 +1108,222 @@ def db_rows():
             if 'interrupt' not in str(e).lower():
                 raise                      # ตารางใหญ่มากนับไม่ทัน -> ไม่รู้จำนวนรวม แต่ยังแสดงหน้าได้
         db_deadline(conn, DB_ROWS_TIMEOUT)
-        rows = conn.execute(f'SELECT * FROM {qt}{w}{o} LIMIT ? OFFSET ?',
-                            args + [size + 1, (page - 1) * size]).fetchall()   # ดึงเกินมา 1 แถวไว้ดูว่ามีหน้าถัดไปไหม
+        sel = f'{loc_info}, {qt}.*' if loc_mode == 'rowid' else '*'
+        raw_rows = conn.execute(f'SELECT {sel} FROM {qt}{w}{o} LIMIT ? OFFSET ?',
+                                args + [size + 1, (page - 1) * size]).fetchall()
 
-    has_more = len(rows) > size
-    rows = rows[:size]
+    has_more = len(raw_rows) > size
+    raw_rows = raw_rows[:size]
+    if loc_mode == 'rowid':
+        row_keys = [db_val(r[0]) for r in raw_rows]
+        rows = [r[1:] for r in raw_rows]
+    elif loc_mode == 'pk':
+        pk_idx = [cols.index(k) for k in loc_info]
+        row_keys = [(None if any(isinstance(r[i], (bytes, bytearray, memoryview)) for i in pk_idx)
+                     else [db_val(r[i]) for i in pk_idx]) for r in raw_rows]
+        rows = raw_rows
+    else:
+        row_keys, rows = [], raw_rows
+
     last_page = max(1, -(-total // size)) if total is not None else page + (1 if has_more else 0)
-    return jsonify(success=True, rows=[[db_val(v) for v in r] for r in rows], total=total,
-                   last_page=last_page, has_more=has_more)
+    return jsonify(success=True, rows=[[db_val(v) for v in r] for r in rows], row_keys=row_keys,
+                   editable=(loc_mode is not None), total=total, last_page=last_page, has_more=has_more)
+
+
+def _require_editable_table(conn, table):
+    kinds = {o['name']: o['type'] for o in db_objects(conn)}
+    if table not in kinds:
+        raise DbError('Table not found', 404)
+    if kinds[table] != 'table':
+        raise DbError('Views cannot be modified directly', 400)
+    col_meta = db_columns(conn, table)
+    loc_mode, loc_info = db_row_locator(conn, table, 'table', col_meta)
+    if loc_mode is None:
+        raise DbError('Table has no rowid or primary key and cannot be edited safely', 400)
+    return col_meta, loc_mode, loc_info
+
+
+@app.route('/api/db/cell', methods=['GET', 'POST'])
+@db_route
+def db_cell():
+    """GET: ดึงค่าเต็มของเซลล์ (กรณีข้อความยาวเกิน DB_CELL_MAX) ; POST: แก้ไขค่าในเซลล์ (รองรับ NULL)"""
+    src = request.args if request.method == 'GET' else request.form
+    path = db_path_from(src.get('p'))
+    table, col_name = src.get('table', ''), src.get('column', '')
+    try:
+        rk = json.loads(src.get('row_key') or 'null')
+    except (ValueError, TypeError):
+        raise DbError('Invalid row_key')
+    if rk is None:
+        raise DbError('row_key is required')
+
+    if request.method == 'GET':
+        with db_connect(path) as conn:
+            col_meta, loc_mode, loc_info = _require_editable_table(conn, table)
+            if col_name not in {c['name'] for c in col_meta}:
+                raise DbError('Column not found', 404)
+            w_sql, w_args = _rk_where(loc_mode, loc_info, rk)
+            row = conn.execute(f'SELECT {qident(col_name)} FROM {qident(table)} WHERE {w_sql}', w_args).fetchone()
+            if row is None:
+                raise DbError('Row not found', 404)
+            v = row[0]
+            if isinstance(v, (bytes, bytearray, memoryview)):
+                return jsonify(success=True, is_blob=True, size=len(v), value=None, is_null=False)
+            return jsonify(success=True, is_blob=False, is_null=(v is None), value=None if v is None else str(v))
+
+    is_null = request.form.get('is_null') == '1'
+    raw_val = request.form.get('value', '')
+    with db_connect_rw(path) as conn:
+        col_meta, loc_mode, loc_info = _require_editable_table(conn, table)
+        by_name = {c['name']: c for c in col_meta}
+        if col_name not in by_name:
+            raise DbError('Column not found', 404)
+        cinfo = by_name[col_name]
+        if cinfo.get('generated'):
+            raise DbError('Generated columns cannot be modified', 400)
+        w_sql, w_args = _rk_where(loc_mode, loc_info, rk)
+        qt, qc = qident(table), qident(col_name)
+        cur_row = conn.execute(f'SELECT {qc} FROM {qt} WHERE {w_sql}', w_args).fetchone()
+        if cur_row is None:
+            raise DbError('Row not found (it may have been deleted or modified)', 404)
+        if isinstance(cur_row[0], (bytes, bytearray, memoryview)) and not is_null:
+            raise DbError('BLOB values cannot be edited as text (you can only set them to NULL)', 400)
+
+        new_val = None if is_null else _coerce_db_val(raw_val, cinfo['type'])
+        with conn:
+            cur = conn.execute(f'UPDATE {qt} SET {qc} = ? WHERE {w_sql}', [new_val] + w_args)
+            if cur.rowcount == 0:
+                raise DbError('No row was updated', 404)
+
+        cols = [c['name'] for c in col_meta]
+        if loc_mode == 'rowid':
+            new_rk = rk
+            if cinfo['pk'] == 1 and cinfo['type'].upper() == 'INTEGER' and new_val is not None:
+                try:
+                    new_rk = db_val(int(new_val))
+                except (ValueError, TypeError):
+                    pass
+            w2_sql, w2_args = _rk_where(loc_mode, loc_info, new_rk)
+        else:
+            vals = list(rk) if isinstance(rk, list) else [rk]
+            if col_name in loc_info:
+                vals[loc_info.index(col_name)] = new_val
+            new_rk = [db_val(v) for v in vals]
+            w2_sql, w2_args = _rk_where(loc_mode, loc_info, vals)
+        updated = conn.execute(f'SELECT * FROM {qt} WHERE {w2_sql}', w2_args).fetchone()
+
+    audit('db_update_cell', path=path, table=table, column=col_name, is_null=is_null)
+    return jsonify(success=True, value=db_val(updated[cols.index(col_name)]) if updated else db_val(new_val),
+                   row=[db_val(v) for v in updated] if updated else None, row_key=new_rk)
+
+
+@app.route('/api/db/row/insert', methods=['POST'])
+@db_route
+def db_row_insert():
+    """POST /api/db/row/insert  p, table, values=JSON({col: {'is_null': bool, 'use_default': bool, 'value': str}})"""
+    path = db_path_from(request.form.get('p'))
+    table = request.form.get('table', '')
+    try:
+        values = json.loads(request.form.get('values') or '{}')
+    except (ValueError, TypeError):
+        raise DbError('Invalid values payload')
+    if not isinstance(values, dict):
+        raise DbError('Invalid values payload')
+
+    with db_connect_rw(path) as conn:
+        col_meta, _, _ = _require_editable_table(conn, table)
+        by_name = {c['name']: c for c in col_meta if not c.get('generated')}
+        ins_cols, ins_vals = [], []
+        for cname, spec in values.items():
+            if cname not in by_name or not isinstance(spec, dict) or spec.get('use_default'):
+                continue
+            ins_cols.append(qident(cname))
+            ins_vals.append(None if spec.get('is_null') else _coerce_db_val(spec.get('value', ''), by_name[cname]['type']))
+        qt = qident(table)
+        with conn:
+            if ins_cols:
+                ph = ', '.join(['?'] * len(ins_cols))
+                cur = conn.execute(f'INSERT INTO {qt} ({", ".join(ins_cols)}) VALUES ({ph})', ins_vals)
+            else:
+                cur = conn.execute(f'INSERT INTO {qt} DEFAULT VALUES')
+            last_id = cur.lastrowid
+
+    audit('db_insert_row', path=path, table=table, columns=len(ins_cols))
+    return jsonify(success=True, lastrowid=db_val(last_id))
+
+
+@app.route('/api/db/row/delete', methods=['POST'])
+@db_route
+def db_row_delete():
+    """POST /api/db/row/delete  p, table, row_keys=JSON([rk1, rk2, ...])"""
+    path = db_path_from(request.form.get('p'))
+    table = request.form.get('table', '')
+    try:
+        row_keys = json.loads(request.form.get('row_keys') or '[]')
+    except (ValueError, TypeError):
+        raise DbError('Invalid row_keys payload')
+    if not isinstance(row_keys, list) or not row_keys:
+        raise DbError('No rows selected to delete')
+    if len(row_keys) > DB_PAGE_MAX:
+        raise DbError(f'Too many rows selected (limit {DB_PAGE_MAX})')
+
+    deleted = 0
+    with db_connect_rw(path) as conn:
+        _, loc_mode, loc_info = _require_editable_table(conn, table)
+        qt = qident(table)
+        with conn:
+            for rk in row_keys:
+                w_sql, w_args = _rk_where(loc_mode, loc_info, rk)
+                cur = conn.execute(f'DELETE FROM {qt} WHERE {w_sql}', w_args)
+                deleted += max(0, cur.rowcount)
+
+    audit('db_delete_rows', path=path, table=table, deleted=deleted)
+    return jsonify(success=True, deleted=deleted)
 
 
 @app.route('/api/db/query', methods=['POST'])
 @db_route
 def db_query():
-    """SQL console (อ่านอย่างเดียว): ตัวเชื่อมต่อเป็น mode=ro + authorizer ปฏิเสธทุกอย่างที่ไม่ใช่ SELECT/PRAGMA อ่านโครงสร้าง"""
+    """SQL console: ปกติอ่านอย่างเดียว ; เมื่อส่ง write=1 อนุญาต DML/DDL แต่ยังบล็อก ATTACH/DETACH"""
     path = db_path_from(request.form.get('p'))
     sql = (request.form.get('sql') or '').strip()
+    allow_write = request.form.get('write') == '1'
     if not sql:
         return error('SQL is empty')
     if len(sql) > 20000:
         return error('SQL is too long')
-    audit('db_query', path=path, sql=sql[:300])
-    with db_connect(path) as conn:
-        conn.set_authorizer(_db_authorizer)
+    audit('db_query_write' if allow_write else 'db_query', path=path, sql=sql[:300])
+
+    ctx = db_connect_rw(path) if allow_write else db_connect(path)
+    with ctx as conn:
+        conn.set_authorizer(_db_write_authorizer if allow_write else _db_authorizer)
         db_deadline(conn, DB_QUERY_TIMEOUT)
         t0 = time.monotonic()
         try:
             cur = conn.execute(sql)  # ใส่ได้ทีละคำสั่งเท่านั้น (sqlite3 ปฏิเสธหลายคำสั่ง)
             columns = [d[0] for d in cur.description] if cur.description else []
-            rows = cur.fetchmany(DB_QUERY_ROWS + 1)
+            rows = cur.fetchmany(DB_QUERY_ROWS + 1) if columns else []
+            rowcount = cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else None
+            if allow_write and conn.in_transaction:
+                conn.commit()
+            tables = db_objects(conn) if allow_write else None
         except (sqlite3.Error, sqlite3.Warning) as e:
+            if allow_write and conn.in_transaction:
+                conn.rollback()
             msg = str(e)
             if 'not authorized' in msg.lower() or 'authoriz' in msg.lower():
-                msg = 'Only read-only queries (SELECT, and PRAGMA table_info etc.) are allowed here.'
+                msg = ('ATTACH/DETACH and unsafe PRAGMAs are not allowed here.' if allow_write else
+                       'Only read-only queries (SELECT, and PRAGMA table_info etc.) are allowed here.')
             else:
                 msg = db_msg(e)
             return error(msg)
     truncated = len(rows) > DB_QUERY_ROWS
-    return jsonify(success=True, columns=columns, rows=[[db_val(v) for v in r] for r in rows[:DB_QUERY_ROWS]],
-                   truncated=truncated, ms=int((time.monotonic() - t0) * 1000))
+    resp = dict(success=True, columns=columns, rows=[[db_val(v) for v in r] for r in rows[:DB_QUERY_ROWS]],
+                truncated=truncated, rowcount=rowcount, ms=int((time.monotonic() - t0) * 1000))
+    if tables is not None:
+        resp['tables'] = tables
+        resp['size'] = os.path.getsize(path)
+    return jsonify(**resp)
 
 
 @app.route('/extract_file', methods=['POST'])

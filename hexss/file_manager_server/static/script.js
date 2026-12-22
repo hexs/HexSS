@@ -987,7 +987,9 @@ $(document).ready(function () {
     // ตารางข้อมูลใช้ Tabulator (โหลดตอนเปิดครั้งแรก) ; การอ่านฐานข้อมูลทำบน server ทีละหน้า ไม่โหลดไฟล์ทั้งก้อนเข้าเบราว์เซอร์
     const $db = $('#db-modal');
     const dbs = {path: '', tables: [], current: null, cols: [], grid: null, result: null, gridBuilt: false, resultBuilt: false, reqSeq: 0,
-        search: '', total: null, token: 0, sqlTouched: false};
+        search: '', total: null, token: 0, sqlTouched: false, writable: false, editMode: false, tableEditable: false,
+        infoSize: 0, sqliteVer: '', journal: '', selectedKeys: new Map()};
+    let dbEditSaveFn = null;
     let tabulatorPromise = null;
 
     const dbIsOpen = () => $db.hasClass('open');
@@ -1013,11 +1015,13 @@ $(document).ready(function () {
         return tabulatorPromise;
     }
 
-    function rowToObj(row) {
-        const o = {};
+    function rowToObj(row, rk) {
+        const o = {_rk: rk !== undefined ? rk : null};
         row.forEach((v, i) => { o['c' + i] = v; });
         return o;
     }
+
+    const rkKey = rk => JSON.stringify(rk);
 
     // ค่าในเซลล์: NULL / BLOB / ข้อความยาวที่ถูกตัด / ตัวเลข  (สร้างเป็น DOM element ไม่ต่อ HTML จึงไม่มีช่อง XSS)
     function dbCellFormatter(cell) {
@@ -1049,7 +1053,178 @@ $(document).ready(function () {
         return String(v);
     }
 
-    const dbCellDblClick = (e, cell) => dialogAlert(cell.getColumn().getDefinition().title, dbCellText(cell.getValue()));
+    const dbViewCellDblClick = (e, cell) => dialogAlert(cell.getColumn().getDefinition().title, dbCellText(cell.getValue()));
+
+    function closeDbSubModal() {
+        dbEditSaveFn = null;
+        $('#db-edit-modal').hide();
+        $('#db-edit-body').empty();
+    }
+
+    function syncDbEditUI() {
+        const on = dbs.editMode && dbs.writable;
+        $db.toggleClass('is-editable', on);
+        $('#db-mode-toggle').prop('disabled', !dbs.writable).toggleClass('editable', on)
+            .text(!dbs.writable ? 'Read-only (locked)' : (on ? 'Editable (Click to lock)' : 'Read-only (Click to edit)'))
+            .attr('title', !dbs.writable ? 'Database file is read-only on disk'
+                : (on ? 'Editing enabled: changes write directly to the .db file' : 'Opened read-only: click to enable editing'));
+        const canEdit = on && dbs.tableEditable;
+        $('.db-edit-only, #db-edit-hint').toggle(canEdit);
+        const n = dbs.selectedKeys.size;
+        $('#db-del-rows').prop('disabled', n === 0).text(n ? `Delete Selected (${n})` : 'Delete Selected');
+        $('#db-sql').attr('placeholder', on
+            ? 'SELECT / INSERT / UPDATE / DELETE / ALTER ... (one statement; writes directly to disk)'
+            : 'SELECT * FROM ... (read-only; switch to Editable mode to run write queries)');
+    }
+
+    function saveCellValue(cell, colName, rk, val, isNull) {
+        $.post('/api/db/cell', {
+            p: dbs.path, table: dbs.current, column: colName,
+            row_key: JSON.stringify(rk), value: val, is_null: isNull ? '1' : '0'
+        }).done(function (res) {
+            closeDbSubModal();
+            if (res.row && Array.isArray(res.row)) {
+                cell.getRow().update(rowToObj(res.row, res.row_key !== undefined ? res.row_key : rk));
+                cell.getRow().reformat();
+            } else if (dbs.grid && dbs.gridBuilt) {
+                dbs.grid.replaceData();
+            }
+            afterChange();
+            toast('Saved cell', 'success', 1800);
+        }).fail(x => dialogAlert('Cannot update cell', errMsg(x)));
+    }
+
+    function openCellEditor(cell, colMeta) {
+        const rk = cell.getRow().getData()._rk;
+        if (rk === null || rk === undefined) return dbViewCellDblClick(null, cell);
+        if (colMeta.generated) return void toast('Generated columns cannot be modified', 'error');
+        const curVal = cell.getValue();
+
+        const showEditor = (initVal, isNull, isBlob, blobSize) => {
+            if (isBlob) {
+                dialogConfirm(`${colMeta.name} (BLOB)`,
+                    `Binary data (${formatSize(blobSize)}) cannot be edited as text.
+Set this cell to NULL?`,
+                    {danger: true, okText: 'Set NULL'}).then(ok => {
+                    if (ok) saveCellValue(cell, colMeta.name, rk, '', true);
+                });
+                return;
+            }
+            const $body = $('#db-edit-body').empty();
+            $('#db-edit-title').text(`Edit: ${colMeta.name}`);
+            const meta = [colMeta.type || 'ANY', colMeta.pk ? 'PK' : '', colMeta.notnull ? 'NOT NULL' : 'NULLABLE'].filter(Boolean);
+            $('<div class="db-field-meta">').text(meta.join(' · ')).appendTo($body);
+            const $ta = $('<textarea class="db-cell-textarea" spellcheck="false">').val(isNull ? '' : initVal).appendTo($body);
+            const $nullChk = $('<input type="checkbox">').prop('checked', !!isNull);
+            $('<label class="db-null-toggle">').append($nullChk, $('<span>').text('NULL value')).appendTo($body);
+            const syncNull = () => {
+                $ta.prop('disabled', $nullChk.is(':checked'));
+                if (!$nullChk.is(':checked')) $ta.trigger('focus');
+            };
+            $nullChk.on('change', syncNull);
+            $ta.on('input', () => { if ($nullChk.is(':checked')) { $nullChk.prop('checked', false); syncNull(); } });
+            $('#db-edit-null').toggle(!colMeta.notnull).off('click').on('click', () => saveCellValue(cell, colMeta.name, rk, '', true));
+            dbEditSaveFn = () => saveCellValue(cell, colMeta.name, rk, $ta.val(), $nullChk.is(':checked'));
+            $('#db-edit-modal').show();
+            syncNull();
+            if (!isNull) $ta.trigger('select');
+        };
+
+        if (curVal !== null && typeof curVal === 'object' && curVal.b !== undefined) {
+            return showEditor('', false, true, curVal.b);
+        }
+        if (curVal !== null && typeof curVal === 'object' && curVal.t !== undefined) {
+            $.get('/api/db/cell', {p: dbs.path, table: dbs.current, column: colMeta.name, row_key: JSON.stringify(rk)})
+                .done(res => showEditor(res.value || '', res.is_null, res.is_blob, res.size))
+                .fail(x => dialogAlert('Cannot load full cell value', errMsg(x)));
+            return;
+        }
+        showEditor(curVal === null || curVal === undefined ? '' : String(curVal), curVal === null || curVal === undefined, false, 0);
+    }
+
+    function dbCellDblClick(e, cell) {
+        const colMeta = dbs.cols[Number(String(cell.getField()).slice(1))];
+        if (dbs.editMode && dbs.writable && dbs.tableEditable && colMeta) openCellEditor(cell, colMeta);
+        else dbViewCellDblClick(e, cell);
+    }
+
+    function openAddRowModal() {
+        if (!dbs.editMode || !dbs.tableEditable) return;
+        const $body = $('#db-edit-body').empty();
+        $('#db-edit-title').text(`Add Row to "${dbs.current}"`);
+        $('#db-edit-null').hide();
+        const $form = $('<div class="db-row-form">').appendTo($body);
+        const controls = [];
+
+        dbs.cols.forEach(c => {
+            if (c.generated) return;
+            const $f = $('<div class="db-row-field">').appendTo($form);
+            const $head = $('<div class="db-row-head">').appendTo($f);
+            const $lbl = $('<label class="col-label">').text(c.name).appendTo($head);
+            const info = [c.type || '', c.pk ? 'PK' : '', c.notnull ? 'NOT NULL' : ''].filter(Boolean).join(' · ');
+            if (info) $('<small>').text(info).appendTo($lbl);
+
+            const $opts = $('<div class="db-row-opts">').appendTo($head);
+            const autoPk = c.pk === 1 && (c.type || '').toUpperCase() === 'INTEGER';
+            const hasDef = (c.default !== null && c.default !== undefined) || autoPk;
+            const $defChk = $('<input type="checkbox">').prop('checked', hasDef);
+            if (hasDef) $('<label>').append($defChk, $('<span>').text(autoPk ? 'Auto' : `Default (${c.default})`)).appendTo($opts);
+            const $nullChk = $('<input type="checkbox">').prop('checked', !hasDef && !c.notnull);
+            if (!c.notnull) $('<label>').append($nullChk, $('<span>').text('NULL')).appendTo($opts);
+
+            const $inp = $('<input type="text" autocomplete="off" spellcheck="false">').appendTo($f);
+            const sync = which => {
+                if (which === 'def' && $defChk.is(':checked')) $nullChk.prop('checked', false);
+                if (which === 'null' && $nullChk.is(':checked')) $defChk.prop('checked', false);
+                const useDef = hasDef && $defChk.is(':checked');
+                const useNull = !c.notnull && $nullChk.is(':checked');
+                $inp.prop('disabled', useDef || useNull)
+                    .attr('placeholder', useDef ? (autoPk ? '(auto increment)' : String(c.default)) : (useNull ? 'NULL' : ''));
+            };
+            $defChk.on('change', () => sync('def'));
+            $nullChk.on('change', () => sync('null'));
+            sync('');
+            controls.push({name: c.name, inp: $inp, defChk: $defChk, hasDef: hasDef, nullChk: $nullChk, nullable: !c.notnull});
+        });
+
+        dbEditSaveFn = () => {
+            const values = {};
+            controls.forEach(ct => {
+                const useDef = ct.hasDef && ct.defChk.is(':checked');
+                values[ct.name] = {use_default: useDef, is_null: !useDef && ct.nullable && ct.nullChk.is(':checked'), value: ct.inp.val()};
+            });
+            $.post('/api/db/row/insert', {p: dbs.path, table: dbs.current, values: JSON.stringify(values)})
+                .done(() => {
+                    closeDbSubModal();
+                    if (dbs.grid && dbs.gridBuilt) dbs.grid.replaceData();
+                    afterChange();
+                    toast('Row inserted', 'success');
+                })
+                .fail(x => dialogAlert('Cannot insert row', errMsg(x)));
+        };
+        $('#db-edit-modal').show();
+        const first = controls.find(ct => !ct.inp.prop('disabled'));
+        if (first) first.inp.trigger('focus');
+    }
+
+    async function deleteSelectedDbRows() {
+        const keys = Array.from(dbs.selectedKeys.values());
+        if (!keys.length) return;
+        const ok = await dialogConfirm('Delete rows',
+            `Delete ${keys.length} selected row(s) from "${dbs.current}"?
+This writes directly to the database and cannot be undone.`,
+            {danger: true, okText: 'Delete'});
+        if (!ok) return;
+        $.post('/api/db/row/delete', {p: dbs.path, table: dbs.current, row_keys: JSON.stringify(keys)})
+            .done(res => {
+                dbs.selectedKeys.clear();
+                syncDbEditUI();
+                if (dbs.grid && dbs.gridBuilt) dbs.grid.replaceData();
+                afterChange();
+                toast(`Deleted ${res.deleted} row(s)`, 'success');
+            })
+            .fail(x => dialogAlert('Cannot delete rows', errMsg(x)));
+    }
 
     function destroyGrid() {
         if (dbs.grid) { dbs.grid.destroy(); dbs.grid = null; }
@@ -1086,7 +1261,10 @@ $(document).ready(function () {
                     dbs.total = res.total;
                     updateDbStatus(res);
                 }
-                const out = {last_page: res.last_page, data: res.rows.map(rowToObj)};
+                dbs.selectedKeys.clear();
+                syncDbEditUI();
+                const rks = Array.isArray(res.row_keys) ? res.row_keys : [];
+                const out = {last_page: res.last_page, data: res.rows.map((r, idx) => rowToObj(r, rks[idx]))};
                 if (res.total !== null) out.last_row = res.total;
                 resolve(out);
             }).fail(x => reject(errMsg(x, 'Request failed')));
@@ -1097,11 +1275,55 @@ $(document).ready(function () {
         destroyGrid();
         $('#db-grid').empty();
         dbs.total = null;
-        const columns = dbs.cols.map((c, i) => ({
-            title: c.name, field: 'c' + i, headerFilter: 'input', headerSort: true, minWidth: 70,
-            headerTooltip: `${c.name}${c.type ? ' · ' + c.type : ''}${c.pk ? ' · PK' : ''}`,
-            formatter: dbCellFormatter, cellDblClick: dbCellDblClick
-        }));
+        dbs.selectedKeys.clear();
+        syncDbEditUI();
+        const columns = [];
+        if (dbs.editMode && dbs.writable && dbs.tableEditable) {
+            columns.push({
+                title: '', field: '_sel', width: 38, minWidth: 38, hozAlign: 'center', headerHozAlign: 'center',
+                headerSort: false, resizable: false, cssClass: 'db-col-sel',
+                titleFormatter: function () {
+                    const cb = document.createElement('input');
+                    cb.type = 'checkbox';
+                    cb.className = 'db-row-sel';
+                    cb.title = 'Select all on page';
+                    cb.addEventListener('change', function () {
+                        if (!dbs.grid) return;
+                        dbs.selectedKeys.clear();
+                        dbs.grid.getRows().forEach(r => {
+                            const rk = r.getData()._rk;
+                            if (cb.checked && rk !== null && rk !== undefined) dbs.selectedKeys.set(rkKey(rk), rk);
+                        });
+                        $('#db-grid .db-row-cb').prop('checked', cb.checked);
+                        syncDbEditUI();
+                    });
+                    return cb;
+                },
+                formatter: function (cell) {
+                    const rk = cell.getRow().getData()._rk;
+                    if (rk === null || rk === undefined) return '';
+                    const cb = document.createElement('input');
+                    cb.type = 'checkbox';
+                    cb.className = 'db-row-sel db-row-cb';
+                    cb.checked = dbs.selectedKeys.has(rkKey(rk));
+                    cb.addEventListener('click', e => e.stopPropagation());
+                    cb.addEventListener('change', function () {
+                        const k = rkKey(rk);
+                        if (cb.checked) dbs.selectedKeys.set(k, rk);
+                        else dbs.selectedKeys.delete(k);
+                        syncDbEditUI();
+                    });
+                    return cb;
+                }
+            });
+        }
+        dbs.cols.forEach((c, i) => {
+            columns.push({
+                title: c.name, field: 'c' + i, headerFilter: 'input', headerSort: true, minWidth: 70,
+                headerTooltip: `${c.name}${c.type ? ' · ' + c.type : ''}${c.pk ? ' · PK' : ''}${c.generated ? ' · GENERATED' : ''}`,
+                formatter: dbCellFormatter, cellDblClick: dbCellDblClick
+            });
+        });
         dbs.grid = new Tabulator('#db-grid', {
             height: '100%', layout: 'fitDataStretch', columns: columns, placeholder: 'No rows',
             ajaxURL: '/api/db/rows', ajaxRequestFunc: dbFetch,
@@ -1146,6 +1368,8 @@ $(document).ready(function () {
             .done(function (res) {
                 if (token !== dbs.token) return;
                 dbs.cols = res.columns;
+                dbs.tableEditable = !!res.editable;
+                syncDbEditUI();
                 renderStructure(res);
                 buildGrid();
                 if (!dbs.sqlTouched) $('#db-sql').val(`SELECT * FROM "${name.replace(/"/g, '""')}" LIMIT 100;`);
@@ -1176,32 +1400,61 @@ $(document).ready(function () {
         if (tab === 'sql' && dbs.result && dbs.resultBuilt) dbs.result.redraw(true);
     }
 
+    function updateDbMetaText() {
+        $('#db-meta').text(`${formatSize(dbs.infoSize)} · SQLite ${dbs.sqliteVer} · journal: ${dbs.journal}`);
+    }
+
     function dbRun() {
         const sql = $('#db-sql').val().trim();
         const $msg = $('#db-sql-msg');
         if (!sql) return;
+        const write = (dbs.editMode && dbs.writable) ? '1' : '0';
         $msg.removeClass('error').text('Running...');
-        $.ajax({url: '/api/db/query', type: 'POST', dataType: 'json', data: {p: dbs.path, sql: sql}})
+        $.ajax({url: '/api/db/query', type: 'POST', dataType: 'json', data: {p: dbs.path, sql: sql, write: write}})
             .done(function (res) {
                 destroyResult();
                 $('#db-result').empty();
-                dbs.result = new Tabulator('#db-result', {
-                    height: '100%', layout: 'fitDataStretch', placeholder: 'No rows', data: res.rows.map(rowToObj),
-                    columns: res.columns.map((n, i) => ({
-                        title: n, field: 'c' + i, sorter: 'alphanum', minWidth: 70,
-                        formatter: dbCellFormatter, cellDblClick: dbCellDblClick
-                    }))
-                });
-                dbs.result.on('tableBuilt', () => { dbs.resultBuilt = true; });
-                $msg.text(`${res.rows.length} row${res.rows.length === 1 ? '' : 's'}` +
-                    `${res.truncated ? ' (more rows exist, showing the first ' + res.rows.length + ')' : ''} · ${res.ms} ms`);
+                if (res.columns && res.columns.length) {
+                    dbs.result = new Tabulator('#db-result', {
+                        height: '100%', layout: 'fitDataStretch', placeholder: 'No rows', data: res.rows.map(r => rowToObj(r)),
+                        columns: res.columns.map((n, i) => ({
+                            title: n, field: 'c' + i, sorter: 'alphanum', minWidth: 70,
+                            formatter: dbCellFormatter, cellDblClick: dbViewCellDblClick
+                        }))
+                    });
+                    dbs.result.on('tableBuilt', () => { dbs.resultBuilt = true; });
+                    $msg.text(`${res.rows.length} row${res.rows.length === 1 ? '' : 's'}` +
+                        `${res.truncated ? ' (more rows exist, showing the first ' + res.rows.length + ')' : ''} · ${res.ms} ms`);
+                } else {
+                    const rc = (res.rowcount !== null && res.rowcount !== undefined) ? `${res.rowcount} row(s) affected` : 'Statement executed';
+                    $msg.text(`${rc} · ${res.ms} ms`);
+                }
+                if (write === '1') {
+                    if (typeof res.size === 'number') { dbs.infoSize = res.size; updateDbMetaText(); }
+                    if (Array.isArray(res.tables)) {
+                        dbs.tables = res.tables;
+                        renderDbTables();
+                        if (dbs.current && !dbs.tables.some(t => t.name === dbs.current)) {
+                            dbs.current = null;
+                            if (dbs.tables.length) selectDbTable(dbs.tables[0].name);
+                        } else if (dbs.current && /^\s*(alter|create|drop)\b/i.test(sql)) {
+                            selectDbTable(dbs.current);
+                        } else if (dbs.current && dbs.grid && dbs.gridBuilt) {
+                            dbs.grid.replaceData();
+                        }
+                    }
+                    afterChange();
+                }
             })
             .fail(x => $msg.addClass('error').text(errMsg(x, 'Query failed')));
     }
 
     function dbClose() {
         dbs.token++;
-        $db.removeClass('open');
+        closeDbSubModal();
+        dbs.editMode = false;
+        dbs.selectedKeys.clear();
+        $db.removeClass('open is-editable');
         destroyGrid();
         destroyResult();
         $('#db-grid, #db-result, #db-structure, #db-tables').empty();
@@ -1217,8 +1470,16 @@ $(document).ready(function () {
                     dbs.cols = [];
                     dbs.sqlTouched = false;
                     dbs.tab = 'data';
+                    dbs.writable = info.writable !== false;
+                    dbs.editMode = false;
+                    dbs.tableEditable = false;
+                    dbs.selectedKeys.clear();
+                    dbs.infoSize = info.size;
+                    dbs.sqliteVer = info.sqlite_version;
+                    dbs.journal = info.journal_mode;
                     $('#db-name').text(baseName(path));
-                    $('#db-meta').text(`${formatSize(info.size)} · SQLite ${info.sqlite_version} · journal: ${info.journal_mode}`);
+                    updateDbMetaText();
+                    syncDbEditUI();
                     $('#db-table-filter').val('');
                     $('#db-sql').val('');
                     $('#db-sql-msg').removeClass('error').text('');
@@ -1250,6 +1511,18 @@ $(document).ready(function () {
     $('#db-run').click(dbRun);
     $('#db-sql').on('input', () => { dbs.sqlTouched = true; });
     $('#db-refresh').click(() => { if (dbs.grid && dbs.gridBuilt) dbs.grid.replaceData(); });
+    $('#db-mode-toggle').click(function () {
+        if (!dbs.writable) return;
+        dbs.editMode = !dbs.editMode;
+        dbs.selectedKeys.clear();
+        syncDbEditUI();
+        if (dbs.current) buildGrid();
+        toast(dbs.editMode ? 'Editable mode enabled' : 'Switched to Read-only mode', dbs.editMode ? '' : 'success', 2000);
+    });
+    $('#db-add-row').click(openAddRowModal);
+    $('#db-del-rows').click(deleteSelectedDbRows);
+    $('#db-edit-cancel, #db-edit-close').click(closeDbSubModal);
+    $('#db-edit-save').click(() => { if (dbEditSaveFn) dbEditSaveFn(); });
 
     let dbSearchTimer = null;
     $('#db-search').on('input', function () {
@@ -1276,6 +1549,16 @@ $(document).ready(function () {
         }
 
         if (dbIsOpen()) {                      // ตัวดูฐานข้อมูลเปิดอยู่: รับคีย์เอง
+            if ($('#db-edit-modal').is(':visible')) {
+                if (e.key === 'Escape') {
+                    e.preventDefault();
+                    closeDbSubModal();
+                } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+                    e.preventDefault();
+                    if (dbEditSaveFn) dbEditSaveFn();
+                }
+                return;
+            }
             if (e.key === 'Escape') {
                 e.preventDefault();
                 const tag = (document.activeElement && document.activeElement.tagName || '').toLowerCase();

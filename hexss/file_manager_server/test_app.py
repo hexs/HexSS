@@ -25,6 +25,7 @@ def _load_app():
             sys.modules[name] = m
 
         mod('hexss', check_packages=lambda *a, **k: None, Config=object)
+        mod('hexss.pyconfig', Config=object)
         mod('hexss.constants', CYAN='', END='')
         mod('hexss.network', get_local_ipv4_hosts=lambda: [], kill_process_on_port=lambda *a: None)
         mod('hexss.path', iterdir=lambda p: sorted(Path(p).iterdir()), list_drives=lambda: [],
@@ -449,6 +450,149 @@ def test_db_table_locked_by_writer_is_reported(env, dbfile):
         w.execute('ROLLBACK')
         w.close()
     assert env.c.get('/api/db/info', query_string={'p': dbfile}).status_code == 200
+
+
+# ------------------------------------------------------------------ SQLite editor (read/write)
+def test_db_cell_get_and_update_and_coercion(env, dbfile):
+    # GET full value of truncated cell (row id=3 has 3000 'x' chars)
+    g = env.c.get('/api/db/cell', query_string={
+        'p': dbfile, 'table': 'items', 'column': 'note', 'row_key': json.dumps(3)
+    }).get_json()
+    assert g['success'] and not g['is_blob'] and not g['is_null'] and g['value'] == 'x' * 3000
+
+    # Update numeric & text cells + set NULL
+    r1 = env.c.post('/api/db/cell', data={
+        'p': dbfile, 'table': 'items', 'column': 'qty', 'row_key': json.dumps(1), 'value': '42', 'is_null': '0'
+    }, headers=H).get_json()
+    assert r1['success'] and r1['value'] == 42 and isinstance(r1['value'], int)
+
+    r2 = env.c.post('/api/db/cell', data={
+        'p': dbfile, 'table': 'items', 'column': 'name', 'row_key': json.dumps(1), 'value': '', 'is_null': '1'
+    }, headers=H).get_json()
+    assert r2['success'] and r2['value'] is None
+
+    with sqlite3.connect(dbfile) as con:
+        assert con.execute('SELECT name, qty, typeof(qty) FROM items WHERE id = 1').fetchone() == (None, 42, 'integer')
+
+    log = (env.tmp / 'audit' / 'logs' / 'file_manager_audit.log').read_text(encoding='utf-8')
+    assert '| db_update_cell |' in log
+
+
+def test_db_blob_and_generated_and_view_guards(env, dbfile):
+    # BLOB (row id=4) cannot be overwritten with text, but can be cleared to NULL
+    bad_blob = env.c.post('/api/db/cell', data={
+        'p': dbfile, 'table': 'items', 'column': 'blob', 'row_key': json.dumps(4), 'value': 'abc', 'is_null': '0'
+    }, headers=H)
+    assert bad_blob.status_code == 400 and 'blob' in bad_blob.get_json()['error'].lower()
+
+    ok_null = env.c.post('/api/db/cell', data={
+        'p': dbfile, 'table': 'items', 'column': 'blob', 'row_key': json.dumps(4), 'value': '', 'is_null': '1'
+    }, headers=H)
+    assert ok_null.status_code == 200 and ok_null.get_json()['value'] is None
+
+    # Views cannot be edited directly
+    v_bad = env.c.post('/api/db/cell', data={
+        'p': dbfile, 'table': 'v_dup', 'column': 'id', 'row_key': json.dumps(1), 'value': '9', 'is_null': '0'
+    }, headers=H)
+    assert v_bad.status_code == 400 and 'view' in v_bad.get_json()['error'].lower()
+
+    # Generated columns cannot be modified, and updating base column recalculates generated value
+    with sqlite3.connect(dbfile) as con:
+        con.execute('CREATE TABLE gen_t (id INTEGER PRIMARY KEY, a INT, g INT GENERATED ALWAYS AS (a * 10) STORED)')
+        con.execute('INSERT INTO gen_t (id, a) VALUES (1, 5)')
+    s = env.c.get('/api/db/schema', query_string={'p': dbfile, 'table': 'gen_t'}).get_json()
+    assert s['editable'] is True and [c['generated'] for c in s['columns']] == [False, False, True]
+    g_bad = env.c.post('/api/db/cell', data={
+        'p': dbfile, 'table': 'gen_t', 'column': 'g', 'row_key': json.dumps(1), 'value': '99', 'is_null': '0'
+    }, headers=H)
+    assert g_bad.status_code == 400 and 'generated' in g_bad.get_json()['error'].lower()
+    g_ok = env.c.post('/api/db/cell', data={
+        'p': dbfile, 'table': 'gen_t', 'column': 'a', 'row_key': json.dumps(1), 'value': '7', 'is_null': '0'
+    }, headers=H).get_json()
+    assert g_ok['success'] and g_ok['row'] == [1, 7, 70]
+
+
+def test_db_insert_and_delete_rows_and_without_rowid(env, dbfile):
+    # Insert into regular rowid table (auto PK + explicit values + NULL)
+    ins = env.c.post('/api/db/row/insert', data={
+        'p': dbfile, 'table': 'items',
+        'values': json.dumps({
+            'id': {'use_default': True, 'is_null': False, 'value': ''},
+            'name': {'use_default': False, 'is_null': False, 'value': 'added_item'},
+            'qty': {'use_default': False, 'is_null': False, 'value': '99'},
+            'note': {'use_default': False, 'is_null': True, 'value': ''},
+        })
+    }, headers=H).get_json()
+    assert ins['success'] and ins['lastrowid'] == 121
+
+    # Delete multiple rows
+    dl = env.c.post('/api/db/row/delete', data={
+        'p': dbfile, 'table': 'items', 'row_keys': json.dumps([120, 121])
+    }, headers=H).get_json()
+    assert dl['success'] and dl['deleted'] == 2
+    with sqlite3.connect(dbfile) as con:
+        assert con.execute('SELECT COUNT(*) FROM items').fetchone()[0] == 119
+
+    # WITHOUT ROWID composite PK table
+    with sqlite3.connect(dbfile) as con:
+        con.execute('CREATE TABLE kv_wr (ns TEXT, k TEXT, v REAL, PRIMARY KEY (ns, k)) WITHOUT ROWID')
+        con.execute("INSERT INTO kv_wr VALUES ('cfg', 'rate', 1.5)")
+    sc = env.c.get('/api/db/schema', query_string={'p': dbfile, 'table': 'kv_wr'}).get_json()
+    assert sc['editable'] is True and sc['row_key_mode'] == 'pk'
+    rw = env.c.post('/api/db/rows', data={'p': dbfile, 'table': 'kv_wr', 'page': 1, 'size': 10}, headers=H).get_json()
+    assert rw['row_keys'] == [['cfg', 'rate']]
+
+    up = env.c.post('/api/db/cell', data={
+        'p': dbfile, 'table': 'kv_wr', 'column': 'k', 'row_key': json.dumps(['cfg', 'rate']),
+        'value': 'speed', 'is_null': '0'
+    }, headers=H).get_json()
+    assert up['success'] and up['row_key'] == ['cfg', 'speed']
+    dl_wr = env.c.post('/api/db/row/delete', data={
+        'p': dbfile, 'table': 'kv_wr', 'row_keys': json.dumps([['cfg', 'speed']])
+    }, headers=H).get_json()
+    assert dl_wr['success'] and dl_wr['deleted'] == 1
+
+    log = (env.tmp / 'audit' / 'logs' / 'file_manager_audit.log').read_text(encoding='utf-8')
+    assert '| db_insert_row |' in log and '| db_delete_rows |' in log
+
+
+def test_db_query_write_mode_and_readonly_file_guard(env, dbfile):
+    # Default mode (without write=1) still blocks mutations
+    assert env.c.post('/api/db/query', data={'p': dbfile, 'sql': 'DELETE FROM items WHERE id = 1'}, headers=H).status_code == 400
+
+    # With write=1: DML & DDL succeed and return rowcount + refreshed tables
+    u = env.c.post('/api/db/query', data={
+        'p': dbfile, 'sql': "UPDATE items SET name = 'updated_sql' WHERE id <= 2", 'write': '1'
+    }, headers=H).get_json()
+    assert u['success'] and u['rowcount'] == 2
+
+    c = env.c.post('/api/db/query', data={
+        'p': dbfile, 'sql': 'CREATE TABLE new_tbl (x INTEGER PRIMARY KEY, y TEXT)', 'write': '1'
+    }, headers=H).get_json()
+    assert c['success'] and any(t['name'] == 'new_tbl' for t in c['tables'])
+
+    # ATTACH / DETACH and unsafe PRAGMAs remain strictly blocked even with write=1
+    other = str(env.root / 'escaped.db')
+    for forbidden in (f"ATTACH DATABASE '{other}' AS ext", 'DETACH DATABASE main', 'PRAGMA writable_schema = ON'):
+        bad = env.c.post('/api/db/query', data={'p': dbfile, 'sql': forbidden, 'write': '1'}, headers=H)
+        assert bad.status_code == 400 and not bad.get_json()['success'], forbidden
+    assert not os.path.exists(other)
+
+    # Read-only file on disk reports writable=False and rejects write operations with 403
+    if not hasattr(os, 'geteuid') or os.geteuid() != 0:
+        os.chmod(dbfile, stat.S_IREAD)
+        try:
+            info = env.c.get('/api/db/info', query_string={'p': dbfile}).get_json()
+            assert info['writable'] is False
+            ro_err = env.c.post('/api/db/cell', data={
+                'p': dbfile, 'table': 'items', 'column': 'qty', 'row_key': json.dumps(1), 'value': '5', 'is_null': '0'
+            }, headers=H)
+            assert ro_err.status_code == 403
+        finally:
+            os.chmod(dbfile, stat.S_IWRITE | stat.S_IREAD)
+
+    log = (env.tmp / 'audit' / 'logs' / 'file_manager_audit.log').read_text(encoding='utf-8')
+    assert '| db_query_write |' in log
 
 
 # ------------------------------------------------------------------ home page (Drives + Quick Access)

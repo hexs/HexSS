@@ -155,7 +155,7 @@
     <div class="db-bar">
         <div class="db-title"><strong id="db-name"></strong><small id="db-meta"></small></div>
         <div class="db-actions">
-            <span class="db-badge" title="Opened read-only: nothing here can change the file">Read-only</span>
+            <button type="button" id="db-mode-toggle" class="db-badge db-badge-btn" title="Click to toggle Read-only / Editable mode">Read-only</button>
             <button type="button" id="db-download" class="db-btn">Download file</button>
             <button type="button" id="db-close" class="db-btn" title="Close (Esc)">&times;</button>
         </div>
@@ -176,6 +176,9 @@
                 <div class="db-toolbar">
                     <input type="search" id="db-search" placeholder="Search all columns" autocomplete="off" spellcheck="false">
                     <button type="button" id="db-refresh" class="btn btn-outline btn-sm">Refresh</button>
+                    <button type="button" id="db-add-row" class="btn btn-primary btn-sm db-edit-only" style="display:none">+ Add Row</button>
+                    <button type="button" id="db-del-rows" class="btn btn-danger btn-sm db-edit-only" style="display:none" disabled>Delete Selected</button>
+                    <small id="db-edit-hint" class="db-edit-hint" style="display:none">Double-click a cell to edit</small>
                 </div>
                 <div id="db-grid" class="db-grid"></div>
             </div>
@@ -191,6 +194,21 @@
                 <div id="db-result" class="db-grid"></div>
             </div>
         </section>
+    </div>
+</div>
+
+<div id="db-edit-modal" class="modal db-submodal" role="dialog" aria-modal="true" aria-labelledby="db-edit-title">
+    <div class="modal-content db-submodal-content">
+        <div class="modal-header">
+            <h3 id="db-edit-title">Edit Value</h3>
+            <span class="close-btn" id="db-edit-close" title="Close (Esc)">&times;</span>
+        </div>
+        <div class="modal-body" id="db-edit-body"></div>
+        <div class="modal-footer">
+            <button type="button" id="db-edit-null" class="btn btn-outline" style="margin-right:auto;display:none">Set NULL</button>
+            <button type="button" id="db-edit-cancel" class="btn btn-outline">Cancel</button>
+            <button type="button" id="db-edit-save" class="btn btn-primary">Save (Ctrl+Enter)</button>
+        </div>
     </div>
 </div>
 

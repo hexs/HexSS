@@ -1,0 +1,291 @@
+<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>อธิบาย Image Processing 1 มิติ vs Image Classification AI</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head>
+<body>
+  <header class="topbar">
+    <!-- PHASE2B_TOPBAR_START -->
+    <div class="topbar-title">
+      <div id="phaseTabs" class="phase-pills" role="tablist">
+        <button type="button" class="pill pill-btn active" data-phase="phase1">เฟส 1: Image Processing 1 มิติ</button>
+        <button type="button" class="pill pill-btn" data-phase="phase2">เฟส 2: สะพานเชื่อม 2 มิติ → AI</button>
+        <span class="pill muted" title="เตรียมต่อยอดในเฟสถัดไป">เฟส 3: Keras Classification AI</span>
+      </div>
+      <h1 id="mainHeaderTitle">ทำไมการยุบภาพเหลือ 1 มิติ (Grayscale + Threshold) ถึงตันเมื่องานซับซ้อน?</h1>
+    </div>
+    <!-- PHASE2B_TOPBAR_END -->
+    <div class="topbar-actions">
+      <div id="datasetTabs" class="btn-group" role="tablist">
+        <button type="button" class="tab-btn active" data-dataset="easy_case">ชุดที่ 1: งานง่าย</button>
+        <button type="button" class="tab-btn" data-dataset="hard_case">ชุดที่ 2: งานแสงกวน + รอยเล็ก</button>
+      </div>
+      <button type="button" id="btnRegenerate" class="btn-outline" title="สุ่มสร้างชุดภาพตัวอย่างใหม่">สุ่มภาพชุดใหม่</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <section id="datasetBanner" class="banner">
+      <div>
+        <h2 id="datasetTitle">โครงสร้างหน้าจอ Phase 1B พร้อมแล้ว (รอเชื่อมต่อระบบคำนวณสดใน Phase 1C)</h2>
+        <p id="datasetDesc">เลือกชุดข้อมูลด้านบนเพื่อเปรียบเทียบการกระจายตัวของค่าความสว่างเฉลี่ย 1 มิติ ระหว่างกลุ่มชิ้นงานดี (OK) และของเสีย (NG)</p>
+      </div>
+      <div id="datasetCounts" class="count-badges">
+        <span class="badge ok">OK: <strong id="countOk">-</strong></span>
+        <span class="badge ng">NG: <strong id="countNg">-</strong></span>
+        <span class="badge neutral">รวม: <strong id="countTotal">-</strong> ชิ้น</span>
+      </div>
+    </section>
+
+    <div id="phase1View" class="workspace-grid">
+      <section class="panel">
+        <div class="panel-head">
+          <h3>1. กระบวนการมองภาพแบบดั้งเดิม (ยุบทั้งภาพเหลือตัวเลข 1 ค่า)</h3>
+          <div class="sample-meta">
+            <span id="selectedFilename" class="mono">ยังไม่ได้เลือกภาพ</span>
+            <span id="selectedTruthBadge" class="badge neutral">สถานะจริง: -</span>
+          </div>
+        </div>
+
+        <div class="pipeline-row">
+          <div class="stage-card">
+            <div class="stage-label">① ภาพสีต้นฉบับ (RGB)</div>
+            <canvas id="canvasOriginal" width="160" height="160"></canvas>
+            <div class="stage-foot">ภาพจากกล้องหน้างาน</div>
+          </div>
+          <div class="stage-arrow">➜</div>
+          <div class="stage-card">
+            <div class="stage-label">② แปลงเป็นขาวเทา (Grayscale)</div>
+            <canvas id="canvasGray" width="160" height="160"></canvas>
+            <div class="stage-foot">ค่าเฉลี่ยทั้งภาพ: <strong id="selectedMeanVal">-</strong> <small>(SD: <span id="selectedStdVal">-</span>)</small></div>
+          </div>
+          <div class="stage-arrow">➜</div>
+          <div class="stage-card">
+            <div class="stage-label">③ ตัดค่าขาวดำ (Binary)</div>
+            <canvas id="canvasBinary" width="160" height="160"></canvas>
+            <div class="stage-foot"><span id="selectedPredBadge" class="badge neutral">ผลตัดสิน: -</span></div>
+          </div>
+        </div>
+
+        <div class="formula-callout">
+          <strong>จุดสังเกตสำคัญ:</strong> ภาพขนาด 160×160 พิกเซล (25,600 จุด) ถูกหาค่าเฉลี่ยรวมกันเหลือเพียง <strong>"ค่าความสว่าง 1 ตัวเลข"</strong> ทำให้แสงสว่างที่เปลี่ยนไปเพียงเล็กน้อยกลบผลของรอยขีดข่วนขนาดเล็กได้ทันที
+        </div>
+
+        <div class="gallery-header">
+          <h4>คลิกเลือกชิ้นงานตัวอย่างเพื่อดูตำแหน่งบนกราฟ</h4>
+          <div class="filter-group">
+            <button type="button" class="chip active" data-filter="all">ทั้งหมด</button>
+            <button type="button" class="chip" data-filter="OK">เฉพาะของดี (OK)</button>
+            <button type="button" class="chip" data-filter="NG">เฉพาะของเสีย (NG)</button>
+            <button type="button" class="chip warn" data-filter="ERROR">เฉพาะที่ทายผิด!</button>
+          </div>
+        </div>
+        <div id="sampleGrid" class="sample-grid"></div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h3>2. กราฟระฆังคว่ำ 2 ลูก บนแกนความสว่าง 1 มิติ (0 – 255)</h3>
+          <span id="overlapBadge" class="badge neutral">สถานะกราฟ: รอข้อมูล</span>
+        </div>
+
+        <div class="chart-legend">
+          <span><i class="dot ok"></i> กลุ่มของดี (OK)</span>
+          <span><i class="dot ng"></i> กลุ่มของเสีย (NG)</span>
+          <span><i class="dot overlap"></i> พื้นที่กราฟทับซ้อน (โซนทายผิด)</span>
+          <span><i class="dot line"></i> เส้นตัด Threshold</span>
+          <span><i class="dot active-pt"></i> ภาพที่เลือกอยู่</span>
+        </div>
+
+        <div class="chart-wrap">
+          <canvas id="bellCurveCanvas" width="680" height="300"></canvas>
+        </div>
+
+        <div class="stats-bar">
+          <div>กลุ่ม OK: ค่าเฉลี่ย μ = <strong id="statOkMean">-</strong> | การกระจาย σ = <strong id="statOkStd">-</strong></div>
+          <div>กลุ่ม NG: ค่าเฉลี่ย μ = <strong id="statNgMean">-</strong> | การกระจาย σ = <strong id="statNgStd">-</strong></div>
+        </div>
+
+        <div class="control-box">
+          <div class="slider-head">
+            <label for="thresholdSlider">เลื่อนเส้นตัดสิน Threshold (ความสว่าง):</label>
+            <div class="slider-actions">
+              <span id="thresholdValue" class="thresh-readout">150.0</span>
+              <button type="button" id="btnAutoMidpoint" class="btn-sm">ตั้งค่ากึ่งกลางอัตโนมัติ</button>
+            </div>
+          </div>
+          <input type="range" id="thresholdSlider" min="0" max="255" step="0.5" value="150">
+          <div class="polarity-row">
+            <span>เงื่อนไขการตัดสิน:</span>
+            <button type="button" id="btnPolarityGtOk" class="chip active" data-polarity="gt_is_ok">สว่างกว่าเส้น = OK (รอยเสียมืด)</button>
+            <button type="button" id="btnPolarityLtOk" class="chip" data-polarity="lt_is_ok">มืดกว่าเส้น = OK (รอยเสียสว่าง)</button>
+          </div>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-title">ความแม่นยำรวม (Accuracy)</div>
+            <div id="metricAccuracy" class="kpi-val primary">-</div>
+            <div id="metricCorrectCount" class="kpi-sub">ทายถูก - / - ชิ้น</div>
+          </div>
+          <div class="kpi-card warn">
+            <div class="kpi-title">ของดีตีเสีย (False NG / Overkill)</div>
+            <div id="metricFalseNg" class="kpi-val warn-txt">-</div>
+            <div id="metricFalseNgPct" class="kpi-sub">สูญเสียของดีฟรี -%</div>
+          </div>
+          <div class="kpi-card danger">
+            <div class="kpi-title">ของเสียหลุดรอด (Escape / False OK)</div>
+            <div id="metricFalseOk" class="kpi-val danger-txt">-</div>
+            <div id="metricFalseOkPct" class="kpi-sub">หลุดไปหาลูกค้า -%</div>
+          </div>
+        </div>
+
+        <div id="insightBox" class="insight-box">
+          <strong>บทสรุปหน้างาน:</strong> ลองขยับแถบเลื่อน Threshold เพื่อสังเกตการแลกกันระหว่าง "ของดีตีเสีย" กับ "ของเสียหลุดรอด" เมื่อกราฟ 2 ลูกซ้อนทับกัน
+        </div>
+      </section>
+    </div>
+    <!-- PHASE2B_VIEW_START -->
+    <div id="phase2View" class="workspace-grid hidden">
+      <section class="panel">
+        <div class="panel-head">
+          <h3>1. กางข้อมูลออกเป็น 2 มิติ (เพิ่มแกนคุณลักษณะที่ 2)</h3>
+          <div class="sample-meta">
+            <span id="p2SelectedFilename" class="mono">รอเชื่อมข้อมูล...</span>
+            <span id="p2SelectedBadge" class="badge neutral">สถานะจริง: -</span>
+          </div>
+        </div>
+
+        <div class="feature-select-box">
+          <div class="polarity-row">
+            <strong>เลือกตัวแปรแกน Y:</strong>
+            <button type="button" id="btnYEdge" class="chip active" data-ykey="edge">ความคมชัดรอยขอบเฉพาะจุด (Local Edge)</button>
+            <button type="button" id="btnYContrast" class="chip" data-ykey="contrast">ความแปรปรวนแสงทั้งภาพ (Global SD)</button>
+          </div>
+          <p id="p2YFeatureDesc" class="sub-note">กรองแสงเงาพื้นหลังออกแล้ววัดความคมชัดขอบเฉพาะจุด ช่วยจับรอยขีดข่วนเล็กๆ ได้โดยไม่สนว่าแสงรวมจะมืดหรือสว่าง</p>
+        </div>
+
+        <div class="pipeline-row">
+          <div class="stage-card">
+            <div class="stage-label">① ภาพชิ้นงานจริง</div>
+            <canvas id="p2CanvasOrig" width="160" height="160"></canvas>
+            <div class="stage-foot">คลิกจุดบนกราฟเพื่อเปลี่ยนรูป</div>
+          </div>
+          <div class="stage-arrow">+</div>
+          <div class="stage-card">
+            <div class="stage-label">② แกน X: ความสว่างเฉลี่ย</div>
+            <canvas id="p2CanvasGray" width="160" height="160"></canvas>
+            <div class="stage-foot">ค่าจริง: <strong id="p2RawX">-</strong> <small>(สเกล <span id="p2NormX">-</span>)</small></div>
+          </div>
+          <div class="stage-arrow">+</div>
+          <div class="stage-card">
+            <div class="stage-label">③ แกน Y: สกัดรอยขอบ</div>
+            <canvas id="p2CanvasEdge" width="160" height="160"></canvas>
+            <div class="stage-foot">ค่าจริง: <strong id="p2RawY">-</strong> <small>(สเกล <span id="p2NormY">-</span>)</small></div>
+          </div>
+        </div>
+
+        <div class="scatter-toolbar">
+          <strong>มุมมองพิกัดข้อมูล:</strong>
+          <div class="filter-group">
+            <button type="button" id="btnDim1D" class="chip" data-dim="1d">ยุบเหลือ 1 มิติ (กองทับกันบนแกน X)</button>
+            <button type="button" id="btnDim2D" class="chip active" data-dim="2d">กางออก 2 มิติ (แยกกลุ่มบนแกน X-Y)</button>
+          </div>
+        </div>
+
+        <div class="chart-wrap">
+          <canvas id="scatter2dCanvas" width="640" height="330"></canvas>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h3>2. หมุนเส้นแบ่ง 2 มิติ → ยุบกลับเป็นกราฟระฆังคว่ำที่แยกขาด!</h3>
+          <span id="p2OverlapBadge" class="badge neutral">สถานะกราฟ: รอ Phase 2C</span>
+        </div>
+
+        <div class="neuron-card">
+          <div class="neuron-title">สมการเซลล์ประสาทเทียม 1 ตัว (Single Neuron Concept)</div>
+          <div class="neuron-eq">
+            Score = (<strong id="p2WeightX">0.00</strong> × แกน X) + (<strong id="p2WeightY">1.00</strong> × แกน Y)
+          </div>
+          <p class="sub-note">การหมุนมุมเส้นแบ่ง คือการปรับน้ำหนักความสำคัญ <strong>w₁, w₂</strong> เพื่อรวมหลายตัวแปรให้กลับมาเป็น <strong>"ตัวเลขคะแนนเดียว"</strong> แล้วพล็อตกราฟระฆังคว่ำเหมือนที่ทีมคุ้นเคย</p>
+        </div>
+
+        <div class="control-box">
+          <div class="slider-head">
+            <label for="p2AngleSlider">มุมหมุนแกนตัดสิน (θ):</label>
+            <div class="slider-actions">
+              <span id="p2AngleVal" class="thresh-readout">90.0°</span>
+              <button type="button" id="btnPreset1D" class="btn-sm">0° (ใช้แค่แกน X เดิม)</button>
+              <button type="button" id="btnAutoOptimal2D" class="btn-sm btn-accent">หามุมแยกดีที่สุดอัตโนมัติ</button>
+            </div>
+          </div>
+          <input type="range" id="p2AngleSlider" min="0" max="180" step="0.5" value="90">
+
+          <div class="slider-head">
+            <label for="p2ThreshSlider">เส้นตัดคะแนนรวม (Threshold):</label>
+            <div class="slider-actions">
+              <span id="p2ThreshVal" class="thresh-readout">50.0</span>
+              <button type="button" id="btnP2PolGt" class="chip active" data-pol="gt_is_ok">ฝั่งคะแนนสูง = OK</button>
+              <button type="button" id="btnP2PolLt" class="chip" data-pol="lt_is_ok">ฝั่งคะแนนต่ำ = OK</button>
+            </div>
+          </div>
+          <input type="range" id="p2ThreshSlider" min="-100" max="150" step="0.5" value="50">
+        </div>
+
+        <div class="chart-wrap">
+          <canvas id="p2BellCanvas" width="680" height="235"></canvas>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-title">ความแม่นยำ 2 มิติ (Accuracy)</div>
+            <div id="p2MetricAcc" class="kpi-val primary">-</div>
+            <div id="p2MetricCompare" class="kpi-sub">เทียบกับ 1 มิติเดิม: -</div>
+          </div>
+          <div class="kpi-card warn">
+            <div class="kpi-title">ของดีตีเสีย (False NG)</div>
+            <div id="p2MetricFalseNg" class="kpi-val warn-txt">-</div>
+            <div id="p2MetricFalseNgPct" class="kpi-sub">สูญเสียของดีฟรี -%</div>
+          </div>
+          <div class="kpi-card danger">
+            <div class="kpi-title">ของเสียหลุดรอด (Escape)</div>
+            <div id="p2MetricFalseOk" class="kpi-val danger-txt">-</div>
+            <div id="p2MetricFalseOkPct" class="kpi-sub">หลุดไปหาลูกค้า -%</div>
+          </div>
+        </div>
+
+        <div id="p2InsightBox" class="ai-bridge-box">
+          <strong>สะพานเชื่อมสู่ Keras AI (เฟส 3):</strong> งานที่มีแค่รอยขีดข่วนแบบเดียว มนุษย์ยังพอคิดสูตรแกนที่ 2 เองได้ แต่ถ้าหน้างานจริงมีทั้งคราบมัน รอยบุบ สีเพี้ยนปนกัน <strong>Keras AI</strong> จะช่วยค้นหาแกนคุณลักษณะเหล่านี้ให้เองนับร้อยนับพันมิติอัตโนมัติ!
+        </div>
+      </section>
+    </div>
+    <!-- PHASE2B_VIEW_END -->
+  </main>
+
+  <script>
+    (() => {
+      const titles = {
+        phase1: "ทำไมการยุบภาพเหลือ 1 มิติ (Grayscale + Threshold) ถึงตันเมื่องานซับซ้อน?",
+        phase2: "สะพานเชื่อมความคิด: กางออกเป็น 2 มิติ แล้วรวมคะแนนกลับมาเป็นกราฟระฆังคว่ำที่แยกขาด!"
+      };
+      document.querySelectorAll("#phaseTabs .pill-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const phase = btn.dataset.phase;
+          document.querySelectorAll("#phaseTabs .pill-btn").forEach((b) => b.classList.toggle("active", b === btn));
+          document.getElementById("phase1View").classList.toggle("hidden", phase !== "phase1");
+          document.getElementById("phase2View").classList.toggle("hidden", phase !== "phase2");
+          document.getElementById("mainHeaderTitle").textContent = titles[phase] || titles.phase1;
+          window.dispatchEvent(new CustomEvent("app:phasechange", { detail: { phase } }));
+        });
+      });
+    })();
+  </script>
+  <script src="{{ url_for('static', filename='js/phase1_app.js') }}" defer></script>
+  <script src="{{ url_for('static', filename='js/phase2_app.js') }}" defer></script>
+</body>
+</html>

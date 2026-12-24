@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+_apply_update.py
+_pack_project.py
+_bundle_*.txt
+generated_datasets/
+.vscode/
+.idea/

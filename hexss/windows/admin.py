@@ -28,7 +28,7 @@ def relaunch_as_admin() -> None:
 
 
 if __name__ == "__main__":
-    import hexss.server.file_manager_server
+    import hexss.file_manager_server
 
     print("is_admin (before):", is_admin())
     relaunch_as_admin()  # will exit here if not admin
@@ -36,4 +36,4 @@ if __name__ == "__main__":
     # Only runs in the elevated child:
     print("is_admin (after):", is_admin())
     print("Running with administrator privileges.")
-    hexss.server.file_manager_server.run()
+    hexss.file_manager_server.run()

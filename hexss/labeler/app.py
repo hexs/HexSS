@@ -28,6 +28,7 @@ from hexss.labeler.runtime import (
     load_user_config,
 )
 from hexss.labeler.detect_predict import (
+    MIN_PREDICT_CONF,
     STANDARD_CLS_MODELS,
     STANDARD_MODELS,
     clear_predictions,
@@ -83,6 +84,23 @@ def _get_yolo_dir(data_store: dict) -> Path:
 
 
 EXPORT_TASK_DIRS = ('detect', 'classify')
+
+
+def _resolve_yolo_subpath(yolo_dir: Path, raw_subpath: str) -> tuple[str, Path]:
+    """Validate a relative subpath inside yolo_dir, rejecting absolute paths and `..` traversal."""
+    if not raw_subpath or not isinstance(raw_subpath, str):
+        raise ValueError("Missing path name")
+    cleaned = raw_subpath.strip().replace('\\', '/').strip('/')
+    if not cleaned:
+        raise ValueError("Missing path name")
+    p = Path(cleaned)
+    if p.is_absolute() or any(part in {'', '.', '..'} for part in p.parts):
+        raise ValueError(f"Invalid path: {raw_subpath!r}")
+    yolo_resolved = yolo_dir.resolve()
+    target = (yolo_resolved / p).resolve()
+    if not target.is_relative_to(yolo_resolved) or target == yolo_resolved:
+        raise ValueError(f"Path escapes yolo directory: {raw_subpath!r}")
+    return target.relative_to(yolo_resolved).as_posix(), target
 
 
 def _safe_child_path(base_dir: Path, name: str) -> Path:
@@ -166,8 +184,33 @@ def _resolve_training_dataset_path(
     return f"{fallback_task}/{cleaned}", _safe_child_path(yolo_resolved / fallback_task, cleaned)
 
 
+_MAX_CACHED_DATASETS = 8
+
+
+def _invalidate_cached_dataset(data_store: dict, target_path: Path) -> None:
+    """Release and remove any cached MediaDataset matching `target_path`."""
+    resolved = target_path.resolve()
+    active = data_store.get('media')
+    if active is not None and active.source_path.resolve() == resolved:
+        try:
+            active.release()
+        except Exception:
+            pass
+        data_store['media'] = None
+
+    lock = data_store.setdefault('_datasets_lock', threading.RLock())
+    cache = data_store.setdefault('_datasets', {})
+    with lock:
+        ds = cache.pop(str(resolved), None)
+        if ds is not None:
+            try:
+                ds.release()
+            except Exception:
+                pass
+
+
 def _get_dataset(data_store: dict, source: Optional[str] = None) -> Optional[MediaDataset]:
-    """Return the requested MediaDataset (cached per source) or active data_store['media']."""
+    """Return the requested MediaDataset (LRU-cached per source) or active data_store['media']."""
     if not source:
         return data_store.get('media')
 
@@ -182,10 +225,18 @@ def _get_dataset(data_store: dict, source: Optional[str] = None) -> Optional[Med
     cache = data_store.setdefault('_datasets', {})
     key = str(target_path)
     with lock:
-        ds = cache.get(key)
+        ds = cache.pop(key, None)
         if ds is None:
             ds = MediaDataset(target_path)
-            cache[key] = ds
+        cache[key] = ds
+        while len(cache) > _MAX_CACHED_DATASETS:
+            oldest_key = next(iter(cache))
+            evicted = cache.pop(oldest_key, None)
+            if evicted is not None:
+                try:
+                    evicted.release()
+                except Exception:
+                    pass
         return ds
 
 
@@ -430,6 +481,7 @@ def _append_train_log(
         logs[-1] = formatted
     else:
         logs.append(formatted)
+        training['log_seq'] = int(training.get('log_seq', 0)) + 1
     training['_last_transient'] = bool(transient and is_cr)
 
     if len(logs) > 800:
@@ -520,7 +572,8 @@ def train_task(data_store: dict) -> None:
         device_raw = str(parameters.get('device') or 'auto').strip()
         run_name = re.sub(r'[^A-Za-z0-9_.-]+', '_', str(parameters.get('name') or 'train').strip()).strip('._') or 'train'
         exist_ok = bool(parameters.get('exist_ok', False))
-        project = parameters.get('project', 'runs')
+        raw_project = parameters.get('project') or f"{folder_name}/model"
+        project, project_dir = _resolve_yolo_subpath(base_dir, raw_project)
 
         data_arg = dataset_dir.as_posix() if task_type == 'classify' else yaml_path.name
         cmd = [
@@ -532,7 +585,7 @@ def train_task(data_store: dict) -> None:
             f'batch={batch}',
             f'patience={patience}',
             f'workers={workers}',
-            f'project={(base_dir / project).as_posix()}',
+            f'project={project_dir.as_posix()}',
             f'name={run_name}',
         ]
         if device_raw and device_raw.lower() != 'auto':
@@ -756,13 +809,16 @@ def api_update_frame():
         }), 400
 
     try:
+        annotation = media.get_annotation(frame_key, active_model=active_model)
         return jsonify({
             'status': 'success',
             'source': media.source_path.name,
             'media_type': media.media_type,
             'frame_key': frame_key,
-            'annotation': media.get_annotation(frame_key, active_model=active_model)
+            'annotation': annotation
         })
+    except ValueError as e:
+        return jsonify({'status': 'error', 'message': str(e)}), 400
     except Exception as e:
         print(f"Frame Read Error: {e}")
         return jsonify({'status': 'error', 'message': str(e)}), 500
@@ -1020,10 +1076,6 @@ def api_detect_export_dataset_start():
     export_dataset = data_store['export_dataset']
     media: Optional[MediaDataset] = data_store.get('media')
 
-    if export_dataset['status'] == 'running':
-        if export_dataset['threading'] and export_dataset['threading'].is_alive():
-            return jsonify({'status': 'error', 'message': 'Export in progress'})
-
     req = request.get_json(silent=True) or {}
     folder_name = req.get('folder_name') or req.get('output_path') or 'export_result'
     is_all = bool(req.get('all', False))
@@ -1046,7 +1098,12 @@ def api_detect_export_dataset_start():
 
     valid_ratio = max(0.0, min(0.95, float(default_val_ratio if raw_val_ratio is None else raw_val_ratio)))
 
-    export_dataset['status'] = 'running'
+    jobs_lock = data_store.setdefault('_jobs_lock', threading.RLock())
+    with jobs_lock:
+        if export_dataset['status'] == 'running':
+            if export_dataset['threading'] and export_dataset['threading'].is_alive():
+                return jsonify({'status': 'error', 'message': 'Export in progress'})
+        export_dataset['status'] = 'running'
     export_dataset['result'] = {
         'percent': 0,
         'message': 'Initializing...'
@@ -1275,7 +1332,6 @@ def api_detect_export_dataset_stream():
                 last_dump = current_dump
 
             if current_status in ['completed', 'error', 'stopped']:
-                yield f"data: {current_dump}\n\n"
                 break
 
             time.sleep(0.5)
@@ -1330,6 +1386,12 @@ def api_detect_training_start():
     if raw_exist_ok is None:
         raw_exist_ok = cfg.get('exist_ok', {}).get('value', False)
 
+    try:
+        raw_project = req.get('project') or f"{folder_name}/model"
+        project_rel, _ = _resolve_yolo_subpath(yolo_dir, raw_project)
+    except ValueError as e:
+        return jsonify({'status': 'error', 'message': str(e)}), 400
+
     training['parameters'] = {
         'folder_name': folder_name,
         'preferred_task': preferred_task,
@@ -1342,15 +1404,16 @@ def api_detect_training_start():
         'device': str(raw_dev).strip() or 'auto',
         'name': clean_run_name,
         'exist_ok': bool(raw_exist_ok),
-        'project': req.get('project') or f"{folder_name}/model",
+        'project': project_rel,
     }
 
     training['status'] = 'running'
     training['process'] = None
     training['_last_transient'] = False
-    training['save_dir'] = f"{folder_name}/model/{training['parameters'].get('name', 'train')}"
+    training['save_dir'] = f"{project_rel}/{training['parameters'].get('name', 'train')}"
     training['metrics'] = _default_train_metrics()
     training['logs'] = [f"[{time.strftime('%H:%M:%S')}] Initializing training sequence..."]
+    training['log_seq'] = 1
     training['result'] = {
         'current_epoch': 0,
         'total_epochs': 0,
@@ -1407,26 +1470,35 @@ def api_detect_training_stream():
 
     def generate():
         last_sig = None
-        sent_count = 0
+        sent_seq = 0
         last_tail = ''
         while True:
             current_status = training.get('status', 'idle')
             current_result = training.get('result', {})
             logs_snapshot = list(training.get('logs') or [])
             total_logs = len(logs_snapshot)
+            total_seq = int(training.get('log_seq', total_logs))
 
             reset_logs = False
-            if total_logs < sent_count:
-                sent_count = 0
+            if total_seq < sent_seq:
+                sent_seq = 0
                 reset_logs = True
 
-            new_lines = logs_snapshot[sent_count:]
+            delta = total_seq - sent_seq
+            if delta > total_logs:
+                reset_logs = True
+                new_lines = logs_snapshot
+            elif delta > 0:
+                new_lines = logs_snapshot[-delta:]
+            else:
+                new_lines = []
+
             replace_last = False
             if not new_lines and total_logs > 0 and logs_snapshot[-1] != last_tail:
                 replace_last = True
                 new_lines = [logs_snapshot[-1]]
 
-            sent_count = total_logs
+            sent_seq = total_seq
             last_tail = logs_snapshot[-1] if total_logs > 0 else ''
 
             payload = {
@@ -1450,7 +1522,7 @@ def api_detect_training_stream():
                 payload['epoch'],
                 payload['epoch_percent'],
                 payload['message'],
-                total_logs,
+                total_seq,
                 last_tail,
             )
 
@@ -1637,11 +1709,6 @@ def api_detect_predict_start():
     data_store = app.config['data']
     predict_state = _ensure_predict_state(data_store)
 
-    if predict_state.get('status') == 'running':
-        t = predict_state.get('threading')
-        if t and t.is_alive():
-            return jsonify({'status': 'error', 'message': 'Prediction is already running'})
-
     req = request.get_json(silent=True) or {}
     source = req.get('source')
     try:
@@ -1654,7 +1721,6 @@ def api_detect_predict_start():
 
     yolo_dir = _get_yolo_dir(data_store)
     default_pred_model = str(data_store.get('default_predict_model') or 'yolo11m.pt')
-    default_pred_conf = float(data_store.get('default_predict_conf', 0.5))
     default_pred_imgsz = int(data_store.get('default_predict_imgsz', 640))
 
     raw_model_name = req.get('model') or default_pred_model
@@ -1668,14 +1734,19 @@ def api_detect_predict_start():
     if mode not in ('frame', 'all'):
         return jsonify({'status': 'error', 'message': f"Invalid predict mode: {mode!r}"}), 400
 
-    raw_conf = req.get('conf')
     raw_imgsz = req.get('imgsz')
-    conf = max(0.01, min(1.0, float(default_pred_conf if raw_conf is None else raw_conf)))
+    conf = MIN_PREDICT_CONF
     imgsz = max(32, int(default_pred_imgsz if raw_imgsz is None else raw_imgsz))
     frame_key = req.get('frame_key')
     overwrite = bool(req.get('overwrite', mode == 'frame'))
 
-    predict_state['status'] = 'running'
+    jobs_lock = data_store.setdefault('_jobs_lock', threading.RLock())
+    with jobs_lock:
+        if predict_state.get('status') == 'running':
+            t = predict_state.get('threading')
+            if t and t.is_alive():
+                return jsonify({'status': 'error', 'message': 'Prediction is already running'})
+        predict_state['status'] = 'running'
     predict_state['result'] = {
         'percent': 0,
         'processed': 0,
@@ -1738,7 +1809,6 @@ def api_detect_predict_stream():
                 last_dump = current_dump
 
             if current_status in ['completed', 'error', 'stopped']:
-                yield f"data: {current_dump}\n\n"
                 break
 
             time.sleep(0.3)
@@ -1764,11 +1834,14 @@ def api_detect_predict_clear():
     if media is None:
         return jsonify({'status': 'error', 'message': 'No media loaded'}), 400
 
-    removed = clear_predictions(media.detection_dir, frame_key=frame_key, model_name=target_model)
-    detections = (
-        media.get_annotation(frame_key, active_model=raw_model).get('detections')
-        if frame_key else None
-    )
+    try:
+        removed = clear_predictions(media.detection_dir, frame_key=frame_key, model_name=target_model)
+        detections = (
+            media.get_annotation(frame_key, active_model=raw_model).get('detections')
+            if frame_key else None
+        )
+    except ValueError as e:
+        return jsonify({'status': 'error', 'message': str(e)}), 400
     return jsonify({
         'status': 'success',
         'removed': removed,
@@ -1796,12 +1869,15 @@ def api_detect_predict_dismiss():
     if media is None:
         return jsonify({'status': 'error', 'message': 'No media loaded'}), 400
 
-    updated_det = dismiss_prediction(
-        media.detection_dir,
-        frame_key,
-        int(index) if index is not None else None,
-        model_name=raw_model,
-    )
+    try:
+        updated_det = dismiss_prediction(
+            media.detection_dir,
+            frame_key,
+            int(index) if index is not None else None,
+            model_name=raw_model,
+        )
+    except ValueError as e:
+        return jsonify({'status': 'error', 'message': str(e)}), 400
     remaining_boxes = updated_det.get('result', {}).get('boxes', [])
     return jsonify({
         'status': 'success',
@@ -2122,6 +2198,8 @@ def api_media_upload():
             if dest_path is None:
                 skipped.append(f"{safe_target_dir}/{clean_name}")
                 continue
+            if conflict_mode == 'overwrite':
+                _invalidate_cached_dataset(data_store, dest_dir)
             f.save(str(dest_path))
             saved.append(f"{safe_target_dir}/{dest_path.name}")
             suggested_source = safe_target_dir
@@ -2130,6 +2208,8 @@ def api_media_upload():
             if dest_path is None:
                 skipped.append(clean_name)
                 continue
+            if conflict_mode == 'overwrite':
+                _invalidate_cached_dataset(data_store, media_dir / clean_name)
             f.save(str(dest_path))
             saved.append(dest_path.name)
             suggested_source = suggested_source or dest_path.name

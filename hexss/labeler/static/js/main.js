@@ -6,6 +6,17 @@ import * as ui from './ui.js';
 
 let lastSelectedLabel = '';
 let boxSeq = 0;
+let mediaLoadEpoch = 0;
+let isMediaLoading = false;
+
+function escapeHtml(text) {
+    return String(text ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
 
 function nextBoxId() {
     boxSeq = (boxSeq + 1) % 1000;
@@ -83,7 +94,8 @@ function updateMediaTypeBadge() {
 // 1. SYNC LOOP & FRAME UPDATING
 // ========================================================
 setInterval(async () => {
-    if (state.frameKeys.length > 0 &&
+    if (!isMediaLoading &&
+        state.frameKeys.length > 0 &&
         state.targetIndex !== state.currentIndex &&
         !isFetching) {
         try {
@@ -92,13 +104,14 @@ setInterval(async () => {
         } catch (err) {
             console.error('Sync Loop Error:', err);
         } finally {
-            setFetching(false);
+            if (!isMediaLoading) setFetching(false);
         }
     }
 }, 80);
 
 async function updateFrame(index, isNewMedia = false) {
     if (state.frameKeys.length === 0) return;
+    const reqEpoch = mediaLoadEpoch;
     const signal = newAbortController().signal;
     const attemptIndex = Math.max(0, Math.min(parseInt(index, 10) || 0, state.frameKeys.length - 1));
     const frameKey = state.frameKeys[attemptIndex];
@@ -109,6 +122,7 @@ async function updateFrame(index, isNewMedia = false) {
     try {
         const activeModel = getSelectedPredictModel();
         const data = await api.fetchUpdateFrame(frameKey, state.source, signal, activeModel);
+        if (reqEpoch !== mediaLoadEpoch) return;
 
         state.currentIndex = attemptIndex;
         state.undoStack = [];
@@ -129,6 +143,10 @@ async function updateFrame(index, isNewMedia = false) {
         const newSrc = api.getImageURL(state.source, frameKey);
         await new Promise((resolve, reject) => {
             canvas.imageObj.onload = () => {
+                if (reqEpoch !== mediaLoadEpoch) {
+                    resolve();
+                    return;
+                }
                 canvas.konvaImage.width(canvas.imageObj.width);
                 canvas.konvaImage.height(canvas.imageObj.height);
                 if (isNewMedia || state.autoFit) {
@@ -144,7 +162,7 @@ async function updateFrame(index, isNewMedia = false) {
     } catch (e) {
         if (e.name !== 'AbortError') {
             console.error('UpdateFrame Error:', e);
-            state.currentIndex = -1;
+            state.currentIndex = attemptIndex;
         }
     }
 }
@@ -153,7 +171,8 @@ function redrawCanvasBoxes() {
     const activeModel = getSelectedPredictModel();
     canvas.drawAnnotations(state.annotations);
     canvas.drawPredictions(state.predictionsByModel, activeModel, convertPredictionToBox, {
-        showOtherModels: state.showOtherModels
+        showOtherModels: state.showOtherModels,
+        confThreshold: getPredictConfThreshold()
     });
     canvas.boxGroup.getChildren().forEach(child => {
         if (child.getAttr('kind') === 'rect') attachBoxEvents(child);
@@ -174,15 +193,17 @@ async function ensureLabelRegistered(label) {
 }
 
 async function convertPredictionToBox(predData, predIdx = null, predModel = null) {
+    const reqSource = state.source;
+    const reqIndex = state.currentIndex;
     const prevSnapshot = cloneBoxes(state.annotations);
     const newId = nextBoxId();
     const label = predData.label || getActiveLabel();
-    const fk = state.frameKeys[state.currentIndex];
+    const fk = state.frameKeys[reqIndex];
     const sourceModel = predModel || predData.model || getSelectedPredictModel();
     state.annotations[newId] = {xywhn: predData.xywhn, detection: {label}};
     try {
         await api.postUpdateBox({
-            source: state.source,
+            source: reqSource,
             frame_key: fk,
             box_id: newId,
             xywhn: predData.xywhn,
@@ -191,11 +212,12 @@ async function convertPredictionToBox(predData, predIdx = null, predModel = null
         await ensureLabelRegistered(label);
         if (predIdx !== null && predIdx >= 0) {
             const dismissRes = await api.fetchPredictDismiss({
-                source: state.source,
+                source: reqSource,
                 frame_key: fk,
                 model: sourceModel,
                 index: predIdx
             });
+            if (state.source !== reqSource || state.currentIndex !== reqIndex) return;
             if (dismissRes?.detections) {
                 ingestDetectionsPayload(dismissRes.detections);
             } else if (state.predictionsByModel[sourceModel]?.boxes) {
@@ -204,23 +226,30 @@ async function convertPredictionToBox(predData, predIdx = null, predModel = null
                 syncActiveModelPredictions();
             }
         }
+        if (state.source !== reqSource || state.currentIndex !== reqIndex) return;
         pushUndoSnapshot(prevSnapshot);
         syncAnnotatedKeyStatus(fk);
         ui.updateInfoPanel(fk, state.annotations, {onDelete: deleteBox});
         redrawCanvasBoxes();
     } catch (e) {
         console.error(e);
-        delete state.annotations[newId];
+        if (state.source === reqSource && state.currentIndex === reqIndex) {
+            delete state.annotations[newId];
+        }
     }
 }
 
 async function loadMedia(src) {
+    mediaLoadEpoch += 1;
+    const reqEpoch = mediaLoadEpoch;
+    isMediaLoading = true;
     stopPlayback();
     dom.slider.disabled = true;
     abortPendingFetch();
     setFetching(true);
     try {
         const d = await api.fetchSetMedia(src);
+        if (reqEpoch !== mediaLoadEpoch) return;
         state.source = d.source || src;
         state.mediaType = d.media_type || null;
         state.fps = d.fps || 0;
@@ -245,7 +274,6 @@ async function loadMedia(src) {
             canvas.boxGroup.destroyChildren();
             canvas.predictionGroup.destroyChildren();
             canvas.layer.batchDraw();
-            setFetching(false);
             return;
         }
 
@@ -257,12 +285,17 @@ async function loadMedia(src) {
         updateJumpButtonsState();
         canvas.stage.scale({x: 1, y: 1});
         canvas.stage.position({x: 0, y: 0});
+        isMediaLoading = false;
         setFetching(false);
         await updateFrame(0, true);
     } catch (e) {
         console.error(e);
         alert(`Failed to load media "${src}": ${e.message}`);
-        setFetching(false);
+    } finally {
+        if (reqEpoch === mediaLoadEpoch) {
+            isMediaLoading = false;
+            setFetching(false);
+        }
     }
 }
 
@@ -422,12 +455,15 @@ async function redo() {
 }
 
 async function copyFromPreviousFrame(useStep = false) {
+    const reqSource = state.source;
+    const reqIndex = state.currentIndex;
     const offset = useStep ? getFrameStep() : 1;
-    const srcIdx = state.currentIndex - offset;
+    const srcIdx = reqIndex - offset;
     if (srcIdx < 0 || state.frameKeys.length === 0) return;
     const prevKey = state.frameKeys[srcIdx];
     try {
-        const res = await api.fetchUpdateFrame(prevKey, state.source);
+        const res = await api.fetchUpdateFrame(prevKey, reqSource);
+        if (state.source !== reqSource || state.currentIndex !== reqIndex) return;
         const prevBoxes = res?.annotation?.boxes || {};
         const entries = Object.values(prevBoxes);
         if (entries.length === 0) return;
@@ -1446,7 +1482,7 @@ function renderDatasetInspectorCard() {
     if (found && found.ready) {
         cfgDatasetCard.className = 'dataset-inspect-card ready';
         const clsPreview = found.names.length > 0
-            ? found.names.slice(0, 8).join(', ') + (found.names.length > 8 ? ` (+${found.names.length - 8} more)` : '')
+            ? escapeHtml(found.names.slice(0, 8).join(', ') + (found.names.length > 8 ? ` (+${found.names.length - 8} more)` : ''))
             : 'None';
         const augText = found.augmented_frames > 0
             ? ` (${found.base_frames} base + ${found.augmented_frames} aug)`
@@ -1455,13 +1491,13 @@ function renderDatasetInspectorCard() {
             ? `<span style="background:#3b234a; color:#e0b0ff; padding:1px 6px; border-radius:3px; font-size:0.68rem; margin-right:5px;">CLASSIFY</span>`
             : `<span style="background:#1f4738; color:#7ef0c4; padding:1px 6px; border-radius:3px; font-size:0.68rem; margin-right:5px;">DETECT</span>`;
         cfgDatasetCard.innerHTML =
-            `<div>${taskBadge}<strong style="color:#7ef0c4;">Ready:</strong> <b>${found.total_images}</b> total images${augText} — ` +
-            `Train: <b>${found.train_images}</b> | Valid: <b>${found.valid_images}</b></div>` +
-            `<div style="color:#aaa; margin-top:2px;">Classes (${found.nc}): <span style="color:#fff;">${clsPreview}</span></div>`;
+            `<div>${taskBadge}<strong style="color:#7ef0c4;">Ready:</strong> <b>${Number(found.total_images) || 0}</b> total images${augText} — ` +
+            `Train: <b>${Number(found.train_images) || 0}</b> | Valid: <b>${Number(found.valid_images) || 0}</b></div>` +
+            `<div style="color:#aaa; margin-top:2px;">Classes (${Number(found.nc) || 0}): <span style="color:#fff;">${clsPreview}</span></div>`;
     } else {
         cfgDatasetCard.className = 'dataset-inspect-card missing';
         cfgDatasetCard.innerHTML =
-            `<i class="fa-solid fa-triangle-exclamation"></i> Dataset <b>"${chosen}"</b> has not been exported yet. ` +
+            `<i class="fa-solid fa-triangle-exclamation"></i> Dataset <b>"${escapeHtml(chosen)}"</b> has not been exported yet. ` +
             `Please run <b>Dataset Export</b> before starting training.`;
     }
 }
@@ -2186,6 +2222,28 @@ function getSelectedPredictModel() {
     return (predictModelSelect?.value || 'yolo11m.pt').trim().replace(/\\/g, '/');
 }
 
+function getPredictConfThreshold() {
+    const parsed = parseFloat(predictConfInput?.value);
+    if (!Number.isFinite(parsed)) return 0.5;
+    return Math.max(0, Math.min(1, parsed));
+}
+
+function isPredictionVisible(box, threshold = getPredictConfThreshold()) {
+    if (!box || box.conf === undefined || box.conf === null) return true;
+    return Number(box.conf) >= threshold;
+}
+
+function getFilteredActivePredictions() {
+    const threshold = getPredictConfThreshold();
+    const list = [];
+    (state.predictions || []).forEach((box, idx) => {
+        if (isPredictionVisible(box, threshold)) {
+            list.push({box, index: idx});
+        }
+    });
+    return list;
+}
+
 function syncActiveModelPredictions() {
     const active = getSelectedPredictModel();
     const entry = state.predictionsByModel?.[active];
@@ -2226,8 +2284,11 @@ function renderPredictModelLegend() {
     // Put active model first if present
     entries.sort(([a], [b]) => (a === active ? -1 : b === active ? 1 : a.localeCompare(b)));
 
+    const threshold = getPredictConfThreshold();
     entries.forEach(([modelName, entry]) => {
-        const boxCount = Array.isArray(entry?.boxes) ? entry.boxes.length : 0;
+        const boxCount = Array.isArray(entry?.boxes)
+            ? entry.boxes.filter(b => isPredictionVisible(b, threshold)).length
+            : 0;
         const isActive = modelName === active;
         const color = getColorForModel(modelName, active);
 
@@ -2264,7 +2325,7 @@ function renderPredictModelLegend() {
 }
 
 function updatePredictButtons() {
-    const count = (state.predictions || []).length;
+    const count = getFilteredActivePredictions().length;
     if (btnAcceptAll) {
         btnAcceptAll.disabled = count === 0;
         btnAcceptAll.innerHTML = `<i class="fa-solid fa-check-double"></i> Accept (${count})`;
@@ -2304,7 +2365,6 @@ function setPredictUIState(uiState) {
     if (btnQuickPredict) btnQuickPredict.disabled = running;
     if (btnPredictAll) btnPredictAll.disabled = running;
     if (predictModelSelect) predictModelSelect.disabled = running;
-    if (predictConfInput) predictConfInput.disabled = running;
     if (predictProgressContainer) {
         predictProgressContainer.style.display = running ? 'block' : 'none';
     }
@@ -2412,15 +2472,15 @@ function startPredictStream(mode) {
 }
 
 async function acceptAllPredictions() {
-    const preds = state.predictions || [];
-    if (preds.length === 0 || state.currentIndex < 0) return;
+    const filtered = getFilteredActivePredictions();
+    if (filtered.length === 0 || state.currentIndex < 0) return;
 
     const fk = state.frameKeys[state.currentIndex];
     const prevSnapshot = cloneBoxes(state.annotations);
     const merged = cloneBoxes(state.annotations);
     const newLabels = new Set();
 
-    preds.forEach(p => {
+    filtered.forEach(({box: p}) => {
         const lbl = p.label || getActiveLabel();
         merged[nextBoxId()] = {
             xywhn: p.xywhn,
@@ -2438,15 +2498,35 @@ async function acceptAllPredictions() {
         pushUndoSnapshot(prevSnapshot);
         await applyFrameBoxesState(merged);
         const activeModel = getSelectedPredictModel();
-        const dismissRes = await api.fetchPredictDismiss({
-            source: state.source,
-            frame_key: fk,
-            model: activeModel
-        });
+        const allAccepted = filtered.length === (state.predictions || []).length;
+        let dismissRes = null;
+        if (allAccepted) {
+            dismissRes = await api.fetchPredictDismiss({
+                source: state.source,
+                frame_key: fk,
+                model: activeModel
+            });
+        } else {
+            for (let i = filtered.length - 1; i >= 0; i--) {
+                dismissRes = await api.fetchPredictDismiss({
+                    source: state.source,
+                    frame_key: fk,
+                    model: activeModel,
+                    index: filtered[i].index
+                });
+            }
+        }
         if (dismissRes?.detections) {
             ingestDetectionsPayload(dismissRes.detections);
-        } else {
+        } else if (allAccepted) {
             delete state.predictionsByModel[activeModel];
+            syncActiveModelPredictions();
+        } else {
+            const acceptedSet = new Set(filtered.map(item => item.index));
+            if (state.predictionsByModel[activeModel]?.boxes) {
+                state.predictionsByModel[activeModel].boxes =
+                    state.predictionsByModel[activeModel].boxes.filter((_, idx) => !acceptedSet.has(idx));
+            }
             syncActiveModelPredictions();
         }
         redrawCanvasBoxes();
@@ -2493,6 +2573,11 @@ if (predictModelSelect) {
         syncActiveModelPredictions();
         redrawCanvasBoxes();
     });
+}
+if (predictConfInput) {
+    const onPredictConfChange = () => redrawCanvasBoxes();
+    predictConfInput.addEventListener('input', onPredictConfChange);
+    predictConfInput.addEventListener('change', onPredictConfChange);
 }
 if (chkShowOtherModels) {
     chkShowOtherModels.checked = Boolean(state.showOtherModels);
@@ -2800,7 +2885,7 @@ async function browseWorkspace(path = '') {
                 const btn = document.createElement('button');
                 btn.type = 'button';
                 btn.className = 'ws-browse-item';
-                btn.innerHTML = `<span><i class="fa-solid fa-star" style="color:#f1c40f; margin-right:6px;"></i>${q.label}</span><span class="ws-browse-tag" style="background:#333;color:#aaa;">Quick</span>`;
+                btn.innerHTML = `<span><i class="fa-solid fa-star" style="color:#f1c40f; margin-right:6px;"></i>${escapeHtml(q.label)}</span><span class="ws-browse-tag" style="background:#333;color:#aaa;">Quick</span>`;
                 btn.addEventListener('click', () => browseWorkspace(q.path));
                 wsBrowseList.appendChild(btn);
             });
@@ -2808,7 +2893,7 @@ async function browseWorkspace(path = '') {
                 const btn = document.createElement('button');
                 btn.type = 'button';
                 btn.className = 'ws-browse-item';
-                btn.innerHTML = `<span><i class="fa-solid fa-hard-drive" style="color:#3498db; margin-right:6px;"></i>${d.path}</span><span class="ws-browse-tag" style="background:#333;color:#aaa;">${d.type || 'Drive'}</span>`;
+                btn.innerHTML = `<span><i class="fa-solid fa-hard-drive" style="color:#3498db; margin-right:6px;"></i>${escapeHtml(d.path)}</span><span class="ws-browse-tag" style="background:#333;color:#aaa;">${escapeHtml(d.type || 'Drive')}</span>`;
                 btn.addEventListener('click', () => browseWorkspace(d.path));
                 wsBrowseList.appendChild(btn);
             });
@@ -2838,7 +2923,7 @@ async function browseWorkspace(path = '') {
             wsBrowseList.appendChild(btn);
         });
     } catch (e) {
-        wsBrowseList.innerHTML = `<div class="waiting-text" style="color:#e74c3c; padding:10px;">${e.message}</div>`;
+        wsBrowseList.innerHTML = `<div class="waiting-text" style="color:#e74c3c; padding:10px;">${escapeHtml(e.message)}</div>`;
     }
 }
 
@@ -3356,6 +3441,7 @@ canvas.stage.on('mousedown', (e) => {
 canvas.stage.on('mousemove', () => {
     if (state.isPanning) {
         const current = canvas.stage.getPointerPosition();
+        if (!current || !state.lastPointerPosition) return;
         const dx = current.x - state.lastPointerPosition.x;
         const dy = current.y - state.lastPointerPosition.y;
         canvas.stage.move({x: dx, y: dy});
@@ -3422,13 +3508,13 @@ function finishDrawing() {
     }
 }
 
-canvas.stage.on('mouseup', finishDrawing);
 window.addEventListener('mouseup', finishDrawing);
 
 canvas.stage.on('wheel', (e) => {
     e.evt.preventDefault();
     const oldScale = canvas.stage.scaleX();
     const pointer = canvas.stage.getPointerPosition();
+    if (!pointer) return;
     const mousePointTo = {
         x: (pointer.x - canvas.stage.x()) / oldScale,
         y: (pointer.y - canvas.stage.y()) / oldScale
@@ -3456,6 +3542,9 @@ window.addEventListener('resize', () => {
 
 document.addEventListener('keydown', (e) => {
     if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.tagName === 'SELECT') return;
+    const hasOpenModal = Array.from(document.querySelectorAll('.modal-overlay'))
+        .some(el => getComputedStyle(el).display !== 'none');
+    if (hasOpenModal && e.key !== 'Escape') return;
 
     if (e.code === 'Space' && !state.spacePanning) {
         e.preventDefault();

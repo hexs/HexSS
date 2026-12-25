@@ -51,6 +51,27 @@ DEFAULT_AUG_CONFIG: Dict[str, Any] = {
 }
 
 
+def _safe_float(val: Any, default: float, lo: float, hi: Optional[float] = None) -> float:
+    try:
+        v = float(default if val is None else val)
+    except (TypeError, ValueError):
+        v = float(default)
+    if not math.isfinite(v):
+        v = float(default)
+    v = max(lo, v)
+    if hi is not None:
+        v = min(hi, v)
+    return v
+
+
+def _safe_int(val: Any, default: int, lo: int, hi: int) -> int:
+    try:
+        v = int(float(default if val is None else val))
+    except (TypeError, ValueError, OverflowError):
+        v = int(default)
+    return max(lo, min(hi, v))
+
+
 def sanitize_aug_config(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     """Validate, clamp, and merge user-provided augmentation config with defaults."""
     cfg = copy.deepcopy(DEFAULT_AUG_CONFIG)
@@ -58,13 +79,13 @@ def sanitize_aug_config(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         return cfg
 
     cfg['enabled'] = bool(raw.get('enabled', False))
-    cfg['outputs_per_example'] = max(0, min(20, int(raw.get('outputs_per_example', 2))))
-    cfg['min_visibility'] = max(0.01, min(1.0, float(raw.get('min_visibility', 0.20))))
-    cfg['min_box_px'] = max(1.0, float(raw.get('min_box_px', 4.0)))
+    cfg['outputs_per_example'] = _safe_int(raw.get('outputs_per_example'), 2, 0, 20)
+    cfg['min_visibility'] = _safe_float(raw.get('min_visibility'), 0.20, 0.01, 1.0)
+    cfg['min_box_px'] = _safe_float(raw.get('min_box_px'), 4.0, 1.0, 10000.0)
 
     bv = raw.get('border_value')
     if isinstance(bv, (list, tuple)) and len(bv) == 3:
-        cfg['border_value'] = [max(0, min(255, int(c))) for c in bv]
+        cfg['border_value'] = [_safe_int(c, 114, 0, 255) for c in bv]
 
     flip = raw.get('flip')
     if isinstance(flip, dict):
@@ -79,40 +100,40 @@ def sanitize_aug_config(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
 
     rot = raw.get('rotation')
     if isinstance(rot, dict):
-        cfg['rotation']['deg'] = max(0.0, min(45.0, float(rot.get('deg', 0.0))))
+        cfg['rotation']['deg'] = _safe_float(rot.get('deg'), 0.0, 0.0, 45.0)
     elif isinstance(rot, (int, float)):
-        cfg['rotation']['deg'] = max(0.0, min(45.0, float(rot)))
+        cfg['rotation']['deg'] = _safe_float(rot, 0.0, 0.0, 45.0)
 
     shear = raw.get('shear')
     if isinstance(shear, dict):
-        cfg['shear']['horizontal'] = max(0.0, min(45.0, float(shear.get('horizontal', 0.0))))
-        cfg['shear']['vertical'] = max(0.0, min(45.0, float(shear.get('vertical', 0.0))))
+        cfg['shear']['horizontal'] = _safe_float(shear.get('horizontal'), 0.0, 0.0, 45.0)
+        cfg['shear']['vertical'] = _safe_float(shear.get('vertical'), 0.0, 0.0, 45.0)
 
     sat = raw.get('saturation')
     if isinstance(sat, dict):
-        cfg['saturation']['percent'] = max(0.0, min(99.0, float(sat.get('percent', 0.0))))
+        cfg['saturation']['percent'] = _safe_float(sat.get('percent'), 0.0, 0.0, 99.0)
     elif isinstance(sat, (int, float)):
-        cfg['saturation']['percent'] = max(0.0, min(99.0, float(sat)))
+        cfg['saturation']['percent'] = _safe_float(sat, 0.0, 0.0, 99.0)
 
     exp = raw.get('exposure')
     if isinstance(exp, dict):
-        cfg['exposure']['percent'] = max(0.0, min(99.0, float(exp.get('percent', 0.0))))
+        cfg['exposure']['percent'] = _safe_float(exp.get('percent'), 0.0, 0.0, 99.0)
     elif isinstance(exp, (int, float)):
-        cfg['exposure']['percent'] = max(0.0, min(99.0, float(exp)))
+        cfg['exposure']['percent'] = _safe_float(exp, 0.0, 0.0, 99.0)
 
     bri = raw.get('brightness')
     if isinstance(bri, dict):
-        cfg['brightness']['percent'] = max(0.0, min(99.0, float(bri.get('percent', 0.0))))
+        cfg['brightness']['percent'] = _safe_float(bri.get('percent'), 0.0, 0.0, 99.0)
         cfg['brightness']['brighten'] = bool(bri.get('brighten', True))
         cfg['brightness']['darken'] = bool(bri.get('darken', True))
     elif isinstance(bri, (int, float)):
-        cfg['brightness']['percent'] = max(0.0, min(99.0, float(bri)))
+        cfg['brightness']['percent'] = _safe_float(bri, 0.0, 0.0, 99.0)
 
     hue = raw.get('hue')
     if isinstance(hue, dict):
-        cfg['hue']['deg'] = max(0.0, min(180.0, float(hue.get('deg', 0.0))))
+        cfg['hue']['deg'] = _safe_float(hue.get('deg'), 0.0, 0.0, 180.0)
     elif isinstance(hue, (int, float)):
-        cfg['hue']['deg'] = max(0.0, min(180.0, float(hue)))
+        cfg['hue']['deg'] = _safe_float(hue, 0.0, 0.0, 180.0)
 
     return cfg
 
@@ -374,7 +395,7 @@ def apply_photometric(
 
     if abs(exposure_stops) > 1e-6 or abs(brightness_delta) > 1e-6:
         gain = math.pow(2.0, exposure_stops) if abs(exposure_stops) > 1e-6 else 1.0
-        out = cv2.convertScaleAbs(out, alpha=gain, beta=brightness_delta)
+        out = np.clip(out.astype(np.float32) * gain + brightness_delta, 0.0, 255.0).astype(np.uint8)
 
     return out
 
@@ -493,10 +514,11 @@ def generate_augmented_samples(
     boxes: Sequence[BoxItem],
     aug_config: Optional[Dict[str, Any]],
     rng: Optional[random.Random] = None,
+    require_boxes: bool = True,
 ) -> List[Tuple[np.ndarray, List[BoxItem]]]:
     """
     Generate `outputs_per_example` augmented (image, boxes) variants from an original frame.
-    Automatically skips any variant whose boxes were all clipped out of frame.
+    Automatically skips any variant whose boxes were all clipped out of frame when `require_boxes=True`.
     """
     cfg = sanitize_aug_config(aug_config)
     if not has_any_active_transform(cfg):
@@ -516,7 +538,7 @@ def generate_augmented_samples(
             min_visibility=cfg['min_visibility'],
             min_box_px=cfg['min_box_px'],
         )
-        if aug_boxes:
+        if aug_boxes or not require_boxes:
             results.append((aug_img, aug_boxes))
 
     return results

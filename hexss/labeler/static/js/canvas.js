@@ -203,6 +203,7 @@ export function drawPredictions(predictionsByModel, activeModel, onDblClickCallb
     if (!imgW || imgW === 0 || !predictionsByModel) return;
 
     const showOtherModels = options.showOtherModels !== false;
+    const confThreshold = Number.isFinite(Number(options.confThreshold)) ? Number(options.confThreshold) : 0;
     const activeNorm = String(activeModel || '').trim().replace(/\\/g, '/');
 
     // Support both new `{ modelName: { boxes: [...] } }` map and legacy array fallback
@@ -238,6 +239,9 @@ export function drawPredictions(predictionsByModel, activeModel, onDblClickCallb
         const showModelPrefix = !isActive || modelEntries.length > 1;
 
         boxes.forEach((p, idx) => {
+            if (p.conf !== undefined && p.conf !== null && Number(p.conf) < confThreshold) {
+                return;
+            }
             const [cx, cy, nw, nh] = p.xywhn || [0, 0, 0, 0];
             const w = nw * imgW;
             const h = nh * imgH;

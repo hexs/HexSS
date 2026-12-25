@@ -15,6 +15,7 @@ from hexss.json import json_dump, json_load
 
 DETECTION_SCHEMA_VERSION = 2
 LEGACY_MODEL_KEY = 'legacy/unknown'
+MIN_PREDICT_CONF = 0.05
 _DETECTION_FILE_LOCK = threading.RLock()
 
 STANDARD_MODELS = [
@@ -72,10 +73,11 @@ def resolve_model_path(model_name: str, yolo_dir: Path) -> str:
     if not model_name or not isinstance(model_name, str):
         raise ValueError("Model name is required")
     cleaned = model_name.strip()
-    if cleaned in STANDARD_MODELS or cleaned in STANDARD_CLS_MODELS:
-        return cleaned
-
     yolo_resolved = Path(yolo_dir).resolve()
+    if cleaned in STANDARD_MODELS or cleaned in STANDARD_CLS_MODELS:
+        yolo_resolved.mkdir(parents=True, exist_ok=True)
+        return str(yolo_resolved / cleaned)
+
     candidate = (yolo_resolved / cleaned).resolve()
     if not candidate.is_relative_to(yolo_resolved):
         raise ValueError(f"Invalid model path: {model_name!r}")
@@ -156,7 +158,6 @@ def normalize_detection_payload(
             names_list = list(raw_names.values()) if isinstance(raw_names, dict) else list(raw_names or [])
             models_out[norm_key] = {
                 'model': norm_key,
-                'conf_threshold': float(entry.get('conf_threshold', 0.5)),
                 'imgsz': int(entry.get('imgsz', 640)),
                 'updated_at': str(entry.get('updated_at') or ''),
                 'names': names_list,
@@ -181,7 +182,6 @@ def normalize_detection_payload(
         names_list = list(raw_names.values()) if isinstance(raw_names, dict) else list(raw_names or [])
         models_out[legacy_key] = {
             'model': legacy_key,
-            'conf_threshold': float(raw.get('conf_threshold', 0.5)),
             'imgsz': int(raw.get('imgsz', 640)),
             'updated_at': str(raw.get('updated_at') or ''),
             'names': names_list,
@@ -216,22 +216,16 @@ def normalize_detection_payload(
 
 
 def _build_storage_dict(normalized: Dict[str, Any], latest_model: Optional[str] = None) -> Dict[str, Any]:
-    """Build clean on-disk v2 JSON dictionary (preserving `result` of latest_model for external tools)."""
+    """Build clean on-disk JSON dictionary without duplicating `names`/`result` or `version`."""
     models_map = normalized.get('models', {})
     latest = normalize_model_key(latest_model) if latest_model else normalized.get('latest_model')
     if latest not in models_map:
         latest = next(reversed(models_map.keys()), None)
-    latest_entry = models_map.get(latest or '', {})
     return {
-        'version': DETECTION_SCHEMA_VERSION,
         'frame_id': normalized.get('frame_id', ''),
         'size': normalized.get('size', [0, 0]),
         'latest_model': latest,
         'models': models_map,
-        'names': list(latest_entry.get('names', [])),
-        'result': {
-            'boxes': list(latest_entry.get('boxes', [])),
-        },
     }
 
 
@@ -241,8 +235,10 @@ def resolve_model_export_metadata(model_path: str) -> Dict[str, Any]:
     to locate the exported dataset `config.json` (containing `task` and `preprocessing`).
     """
     p = Path(str(model_path))
-    if not p.is_absolute() and not p.exists():
-        return {}
+    if not p.is_absolute():
+        if not p.exists():
+            return {}
+        p = p.resolve()
     cur = p.parent
     for _ in range(5):
         cfg_file = cur / 'config.json'
@@ -254,6 +250,32 @@ def resolve_model_export_metadata(model_path: str) -> Dict[str, Any]:
             break
         cur = cur.parent
     return {}
+
+
+def _resolve_model_run_task(model_path: str) -> Optional[str]:
+    """Read the trained task (`detect`, `classify`, etc.) from the run's `args.yaml` if present."""
+    p = Path(str(model_path))
+    if not p.is_absolute() and not p.exists():
+        return None
+    for candidate_dir in (p.parent.parent, p.parent):
+        args_file = candidate_dir / 'args.yaml'
+        if not args_file.is_file():
+            continue
+        try:
+            import yaml
+            data = yaml.safe_load(args_file.read_text(encoding='utf-8'))
+            if isinstance(data, dict) and data.get('task'):
+                return str(data['task']).strip().lower()
+        except Exception:
+            try:
+                for line in args_file.read_text(encoding='utf-8').splitlines():
+                    if line.startswith('task:'):
+                        val = line.split(':', 1)[1].strip().strip('\'"')
+                        if val:
+                            return val.lower()
+            except Exception:
+                pass
+    return None
 
 
 def _box_iou_and_ios(a_xywhn: Sequence[float], b_xywhn: Sequence[float]) -> Tuple[float, float]:
@@ -343,7 +365,6 @@ def _build_detection_payload_from_boxes(
 
     model_entry = {
         'model': norm_model,
-        'conf_threshold': round(float(conf_threshold), 4),
         'imgsz': int(imgsz),
         'updated_at': now_iso,
         'names': names_list,
@@ -457,9 +478,23 @@ def run_preprocess_aware_predict(
     )
 
 
+def _safe_detection_file(detection_dir: Path, frame_key: str) -> Path:
+    """Resolve `<detection_dir>/<frame_key>.json` safely, rejecting traversal."""
+    if not frame_key or not isinstance(frame_key, str):
+        raise ValueError("Invalid frame_key")
+    cleaned = frame_key.strip()
+    if not cleaned or cleaned in {'.', '..'} or Path(cleaned).name != cleaned:
+        raise ValueError(f"Invalid frame_key: {frame_key!r}")
+    det_dir = detection_dir.resolve()
+    target = (det_dir / f"{cleaned}.json").resolve()
+    if target.parent != det_dir:
+        raise ValueError(f"Invalid frame_key: {frame_key!r}")
+    return target
+
+
 def has_model_prediction(detection_dir: Path, frame_key: str, model_name: str) -> bool:
     """Return True if `frame_key.json` already contains cached predictions for `model_name`."""
-    det_file = detection_dir / f"{frame_key}.json"
+    det_file = _safe_detection_file(detection_dir, frame_key)
     if not det_file.is_file():
         return False
     norm_model = normalize_model_key(model_name)
@@ -517,7 +552,7 @@ def clear_predictions(
 
     targets: List[Path] = []
     if frame_key:
-        t = detection_dir / f"{frame_key}.json"
+        t = _safe_detection_file(detection_dir, frame_key)
         if t.is_file():
             targets.append(t)
     else:
@@ -550,7 +585,10 @@ def clear_predictions(
             if models_map:
                 json_dump(f, _build_storage_dict(normalized))
             else:
-                f.unlink(missing_ok=True)
+                try:
+                    f.unlink(missing_ok=True)
+                except OSError:
+                    pass
     return removed
 
 
@@ -565,7 +603,7 @@ def dismiss_prediction(
     from `frame_key.json`. Preserves other models' entries in the same frame file.
     Returns normalized detection payload after modification.
     """
-    target = detection_dir / f"{frame_key}.json"
+    target = _safe_detection_file(detection_dir, frame_key)
     if not target.is_file():
         return normalize_detection_payload({}, frame_key=frame_key, active_model=model_name)
 
@@ -603,7 +641,10 @@ def dismiss_prediction(
             json_dump(target, saved_dict)
             return normalize_detection_payload(saved_dict, frame_key=frame_key, active_model=model_name)
         else:
-            target.unlink(missing_ok=True)
+            try:
+                target.unlink(missing_ok=True)
+            except OSError:
+                pass
             return normalize_detection_payload({}, frame_key=frame_key, active_model=model_name)
 
 
@@ -629,14 +670,16 @@ def predict_task(data_store: dict) -> None:
         source_path = Path(params['source_path'])
         model_name = normalize_model_key(params.get('model') or 'yolo11m.pt')
         model_path = params['model_path']
-        conf = float(params.get('conf', 0.5))
+        conf = max(MIN_PREDICT_CONF, min(1.0, float(params.get('conf', MIN_PREDICT_CONF))))
         imgsz = int(params.get('imgsz', 640))
         mode = params.get('mode', 'frame')
         start_frame_key = params.get('frame_key')
         overwrite = bool(params.get('overwrite', mode == 'frame'))
 
         export_meta = resolve_model_export_metadata(model_path)
-        if str(export_meta.get('task') or 'detect') == 'classify' or model_name.endswith('-cls.pt'):
+        run_task = _resolve_model_run_task(model_path)
+        inferred_task = run_task or str(export_meta.get('task') or 'detect').strip().lower()
+        if model_name.endswith('-cls.pt') or inferred_task == 'classify':
             raise ValueError(
                 f"Model {model_name!r} is a Classification model (trained with Isolate Objects) "
                 "and cannot predict bounding boxes directly."
@@ -647,6 +690,11 @@ def predict_task(data_store: dict) -> None:
         model_cache = data_store.setdefault('_predict_models', {})
         model_lock = data_store.setdefault('_predict_lock', threading.Lock())
         model = load_yolo_model(model_path, cache=model_cache, lock=model_lock)
+        if str(getattr(model, 'task', '') or '').strip().lower() == 'classify':
+            raise ValueError(
+                f"Model {model_name!r} is a Classification model (trained with Isolate Objects) "
+                "and cannot predict bounding boxes directly."
+            )
         device = get_predict_device()
 
         ds = MediaDataset(source_path)

@@ -441,7 +441,13 @@ class MediaDataset:
                     for bid, bval in data['boxes'].items()
                 }
 
-        det_file = self.detection_dir / f"{frame_key}.json"
+        det_dir = self.detection_dir.resolve()
+        cleaned_fk = str(frame_key or '').strip()
+        if not cleaned_fk or cleaned_fk in {'.', '..'} or Path(cleaned_fk).name != cleaned_fk:
+            raise ValueError(f"Invalid frame_key: {frame_key!r}")
+        det_file = (det_dir / f"{cleaned_fk}.json").resolve()
+        if det_file.parent != det_dir:
+            raise ValueError(f"Invalid frame_key: {frame_key!r}")
         if det_file.exists():
             try:
                 from hexss.labeler.detect_predict import normalize_detection_payload

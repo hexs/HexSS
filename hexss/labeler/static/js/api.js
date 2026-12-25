@@ -1,22 +1,26 @@
+async function parseJsonOrThrow(res) {
+    const data = await res.json().catch(() => null);
+    if (!res.ok) {
+        throw new Error(data?.message || data?.error || `Server error: ${res.status}`);
+    }
+    return data ?? {};
+}
+
 export async function fetchMediaList() {
     const res = await fetch('/api/get_media_list');
-    return await res.json();
+    return await parseJsonOrThrow(res);
 }
 
 export async function fetchSetMedia(source) {
     const res = await fetch(`/api/set_media?source=${encodeURIComponent(source)}`);
-    if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error(err.message || `Server error: ${res.status}`);
-    }
-    return await res.json();
+    return await parseJsonOrThrow(res);
 }
 
 export async function fetchFrameKeys(source = null) {
     let url = '/api/get_frame_keys';
     if (source) url += `?source=${encodeURIComponent(source)}`;
     const res = await fetch(url);
-    return await res.json();
+    return await parseJsonOrThrow(res);
 }
 
 export async function fetchUpdateFrame(frameKey, source, signal, model = null) {
@@ -38,7 +42,7 @@ export async function fetchLoadDetectionLabels(newLabel = null) {
     let url = '/api/load_detection_label';
     if (newLabel) url += `?new_label=${encodeURIComponent(newLabel)}`;
     const res = await fetch(url);
-    return await res.json();
+    return await parseJsonOrThrow(res);
 }
 
 export async function postUpdateBox(payload) {
@@ -47,7 +51,7 @@ export async function postUpdateBox(payload) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
     });
-    return await res.json();
+    return await parseJsonOrThrow(res);
 }
 
 export async function postSetFrameBoxes(payload) {
@@ -56,7 +60,7 @@ export async function postSetFrameBoxes(payload) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
     });
-    return await res.json();
+    return await parseJsonOrThrow(res);
 }
 
 export async function postRemoveBox(payload) {
@@ -65,7 +69,7 @@ export async function postRemoveBox(payload) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
     });
-    return await res.json();
+    return await parseJsonOrThrow(res);
 }
 
 export async function postRenameBox(payload) {
@@ -261,6 +265,7 @@ export function uploadMediaFiles(formData, onProgress = null) {
             }
         };
         xhr.onerror = () => reject(new Error('Network error during upload'));
+        xhr.onabort = () => reject(new Error('Upload aborted'));
         xhr.send(formData);
     });
 }

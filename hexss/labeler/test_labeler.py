@@ -387,7 +387,7 @@ class TestDrawApp2(unittest.TestCase):
 
         self.assertEqual(len(recorded_cmds), 2)
         self.assertEqual(recorded_cmds[0][:3], ['yolo', 'classify', 'train'])
-        self.assertIn('model=yolo11m-cls.pt', recorded_cmds[0])
+        self.assertIn(f"model={(self.yolo_dir / 'yolo11m-cls.pt').resolve().as_posix()}", recorded_cmds[0])
         self.assertTrue(any(arg.endswith('/classify/exp_test/datasets') for arg in recorded_cmds[0]))
         self.assertTrue(any(arg.endswith('/classify/exp_test/model') for arg in recorded_cmds[0]))
         self.assertEqual(recorded_cmds[1][:3], ['yolo', 'detect', 'train'])
@@ -414,7 +414,10 @@ class TestDrawApp2(unittest.TestCase):
         self.assertEqual(models[0], 'exp_test/model/train/weights/best.pt')
         self.assertIn('yolo11m.pt', models)
 
-        self.assertEqual(detect_predict.resolve_model_path('yolo11n.pt', self.yolo_dir), 'yolo11n.pt')
+        self.assertEqual(
+            Path(detect_predict.resolve_model_path('yolo11n.pt', self.yolo_dir)),
+            (self.yolo_dir / 'yolo11n.pt').resolve(),
+        )
         self.assertEqual(
             Path(detect_predict.resolve_model_path('exp_test/model/train/weights/best.pt', self.yolo_dir)),
             best_pt.resolve(),
@@ -442,8 +445,11 @@ class TestDrawApp2(unittest.TestCase):
             names = {0: 'car'}
             boxes = [_FakeBox()]
 
+        recorded_confs = []
+
         class _FakeYOLO:
             def predict(self, *args, **kwargs):
+                recorded_confs.append(kwargs.get('conf'))
                 return [_FakeResult()]
 
         app.config['data'] = {
@@ -490,6 +496,21 @@ class TestDrawApp2(unittest.TestCase):
                     break
                 time.sleep(0.05)
             self.assertEqual(app.config['data']['predict']['status'], 'completed')
+        self.assertTrue(all(c == 0.05 for c in recorded_confs))
+        upd_check = client.get(
+            '/api/update_frame?source=cam.v2&frame_key=frame_2.jpg'
+            '&model=exp_test/model/train/weights/best.pt'
+        ).get_json()
+        best_entry = upd_check['annotation']['detections']['models']['exp_test/model/train/weights/best.pt']
+        self.assertNotIn('conf_threshold', best_entry)
+
+        det_disk = json.loads(
+            (self.media_dir / '.labeler' / 'detections' / 'dir__cam.v2' / 'frame_2.jpg.json').read_text(encoding='utf-8')
+        )
+        self.assertEqual(set(det_disk.keys()), {'frame_id', 'size', 'latest_model', 'models'})
+        self.assertNotIn('version', det_disk)
+        self.assertNotIn('names', det_disk)
+        self.assertNotIn('result', det_disk)
 
         # Predict a second model (`last.pt`) on `frame_2.jpg` — must coexist with `best.pt`!
         class _FakeBox2:
@@ -521,6 +542,21 @@ class TestDrawApp2(unittest.TestCase):
                     break
                 time.sleep(0.05)
             self.assertEqual(app.config['data']['predict']['status'], 'completed')
+        self.assertTrue(all(c == 0.05 for c in recorded_confs))
+        upd_check = client.get(
+            '/api/update_frame?source=cam.v2&frame_key=frame_2.jpg'
+            '&model=exp_test/model/train/weights/best.pt'
+        ).get_json()
+        best_entry = upd_check['annotation']['detections']['models']['exp_test/model/train/weights/best.pt']
+        self.assertNotIn('conf_threshold', best_entry)
+
+        det_disk = json.loads(
+            (self.media_dir / '.labeler' / 'detections' / 'dir__cam.v2' / 'frame_2.jpg.json').read_text(encoding='utf-8')
+        )
+        self.assertEqual(set(det_disk.keys()), {'frame_id', 'size', 'latest_model', 'models'})
+        self.assertNotIn('version', det_disk)
+        self.assertNotIn('names', det_disk)
+        self.assertNotIn('result', det_disk)
 
         # Frame update should include BOTH models in `detections.models`
         res = client.get(
@@ -1111,6 +1147,195 @@ class TestDrawApp2(unittest.TestCase):
         pred_boxes = upd['annotation']['detections']['result']['boxes']
         self.assertEqual(len(pred_boxes), 1)
         np.testing.assert_allclose(pred_boxes[0]['xywhn'], [0.5, 0.5, 12.0 / 200.0, 12.0 / 100.0], atol=1e-4)
+
+    def test_detect_model_with_classify_export_config_still_predicts(self):
+        exp_dir = self.yolo_dir / 'detect' / 'export_result'
+        (exp_dir / 'datasets').mkdir(parents=True)
+        (exp_dir / 'config.json').write_text(json.dumps({
+            'task': 'classify',
+            'names': ['a', 'b'],
+            'preprocessing': {'enabled': True, 'isolate_objects': {'enabled': True}},
+        }), encoding='utf-8')
+
+        run_dir = exp_dir / 'model' / 'train-6'
+        (run_dir / 'weights').mkdir(parents=True)
+        (run_dir / 'weights' / 'best.pt').write_bytes(b'fake-detect-weights')
+        (run_dir / 'args.yaml').write_text("task: detect\nmode: train\n", encoding='utf-8')
+
+        class _DetectYOLO:
+            task = 'detect'
+
+            def predict(self, *args, **kwargs):
+                class _R:
+                    names = {0: 'a'}
+                    boxes = []
+                return [_R()]
+
+        runtime = build_runtime_data_store(media_dir=self.media_dir, yolo_dir=self.yolo_dir)
+        app.config['data'] = runtime
+        client = app.test_client()
+
+        with patch.object(detect_predict, 'load_yolo_model', return_value=_DetectYOLO()):
+            res = client.post('/api/detect/predict/start', json={
+                'source': 'cam.v2',
+                'model': 'detect/export_result/model/train-6/weights/best.pt',
+                'mode': 'frame',
+                'overwrite': True,
+            })
+            self.assertEqual(res.status_code, 200)
+            for _ in range(40):
+                if runtime['predict']['status'] in ('completed', 'error'):
+                    break
+                time.sleep(0.05)
+            self.assertEqual(runtime['predict']['status'], 'completed')
+
+    def test_classify_model_rejected_even_if_export_config_missing_or_detect(self):
+        exp_dir = self.yolo_dir / 'detect' / 'mixed_exp'
+        (exp_dir / 'datasets').mkdir(parents=True)
+        (exp_dir / 'config.json').write_text(json.dumps({
+            'task': 'detect',
+            'names': ['a', 'b'],
+        }), encoding='utf-8')
+
+        run_dir = exp_dir / 'model' / 'train-cls'
+        (run_dir / 'weights').mkdir(parents=True)
+        (run_dir / 'weights' / 'best.pt').write_bytes(b'fake-cls-weights')
+
+        class _ClassifyYOLO:
+            task = 'classify'
+
+        runtime = build_runtime_data_store(media_dir=self.media_dir, yolo_dir=self.yolo_dir)
+        app.config['data'] = runtime
+        client = app.test_client()
+
+        with patch.object(detect_predict, 'load_yolo_model', return_value=_ClassifyYOLO()):
+            res = client.post('/api/detect/predict/start', json={
+                'source': 'cam.v2',
+                'model': 'detect/mixed_exp/model/train-cls/weights/best.pt',
+                'mode': 'frame',
+                'frame_key': 'frame_0.jpg',
+                'overwrite': True,
+            })
+            self.assertEqual(res.status_code, 200)
+            for _ in range(40):
+                if runtime['predict']['status'] in ('completed', 'error'):
+                    break
+                time.sleep(0.05)
+            self.assertEqual(runtime['predict']['status'], 'error')
+            self.assertIn('Classification model', runtime['predict']['result']['message'])
+
+    def test_security_darkening_export_collisions_and_log_seq(self):
+        from hexss.labeler import app as app_mod
+        from hexss.labeler import augmentation as aug_mod
+        from hexss.labeler import export_dataset as exp_mod
+
+        # 1. Darkening must not invert black pixels via abs()
+        black = np.zeros((16, 16, 3), dtype=np.uint8)
+        darkened = aug_mod.apply_photometric(black, brightness_delta=-100.0)
+        self.assertEqual(int(darkened.max()), 0)
+
+        # 2. Export prefix & case-insensitive stem collisions
+        p1 = exp_mod._build_source_export_prefix(self.root / 'a' / 'cam1', True)
+        p2 = exp_mod._build_source_export_prefix(self.root / 'b' / 'cam1', True)
+        self.assertNotEqual(p1, p2)
+        s1 = exp_mod._build_export_stem(p1, 'img_a.jpg', True, {'img_a'})
+        s2 = exp_mod._build_export_stem(p1, 'img_A.png', True, {'img_a'})
+        self.assertNotEqual(s1.lower(), s2.lower())
+
+        # 3. Training log_seq keeps advancing after >800 lines
+        training_state = {'logs': [], '_last_transient': False, 'log_seq': 0}
+        for i in range(850):
+            app_mod._append_train_log(training_state, f"line {i}")
+        self.assertEqual(len(training_state['logs']), 800)
+        self.assertEqual(training_state['log_seq'], 850)
+
+        # 4. Path traversal rejected on training project and frame_key endpoints
+        runtime = build_runtime_data_store(media_dir=self.media_dir, yolo_dir=self.yolo_dir)
+        app.config['data'] = runtime
+        client = app.test_client()
+
+        res_proj = client.post('/api/detect/training/start', json={
+            'folder_name': 'detect/exp_test',
+            'project': '../outside',
+        })
+        self.assertEqual(res_proj.status_code, 400)
+
+        res_upd = client.get('/api/update_frame?source=cam.v2&frame_key=../secret')
+        self.assertEqual(res_upd.status_code, 400)
+
+        res_clr = client.post('/api/detect/predict/clear', json={
+            'source': 'cam.v2',
+            'frame_key': '../secret',
+        })
+        self.assertEqual(res_clr.status_code, 400)
+
+        res_dsm = client.post('/api/detect/predict/dismiss', json={
+            'source': 'cam.v2',
+            'frame_key': '../secret',
+        })
+        self.assertEqual(res_dsm.status_code, 400)
+
+    def test_sanitizers_classify_aug_relative_meta_and_lru_cache(self):
+        from hexss.labeler import app as app_mod
+        from hexss.labeler import augmentation as aug_mod
+        from hexss.labeler import preprocessing as pre_mod
+
+        # 1. Sanitizers handle None, non-numeric, NaN, inf safely
+        p_cfg = pre_mod.sanitize_preprocess_config({
+            'enabled': True,
+            'min_visibility': None,
+            'min_box_px': float('inf'),
+            'tile': {'enabled': True, 'rows': 'bad', 'overlap_percent': float('nan')},
+        })
+        self.assertEqual(p_cfg['min_visibility'], 0.20)
+        self.assertEqual(p_cfg['min_box_px'], 4.0)
+        self.assertEqual(p_cfg['tile']['rows'], 2)
+        self.assertEqual(p_cfg['tile']['overlap_percent'], 10.0)
+
+        a_cfg = aug_mod.sanitize_aug_config({
+            'enabled': True,
+            'outputs_per_example': None,
+            'min_box_px': float('nan'),
+            'rotation': {'deg': 'not-a-num'},
+        })
+        self.assertEqual(a_cfg['outputs_per_example'], 2)
+        self.assertEqual(a_cfg['min_box_px'], 4.0)
+        self.assertEqual(a_cfg['rotation']['deg'], 0.0)
+
+        # 2. Classification augmentation with require_boxes=False keeps variants even with boxes=[]
+        crop = np.full((32, 32, 3), 128, dtype=np.uint8)
+        variants = aug_mod.generate_augmented_samples(
+            crop,
+            [],
+            {'enabled': True, 'outputs_per_example': 3, 'rotation': {'deg': 35.0}},
+            require_boxes=False,
+        )
+        self.assertEqual(len(variants), 3)
+
+        # 3. Relative existing model_path resolves parent config.json
+        rel_exp = self.yolo_dir / 'rel_exp'
+        (rel_exp / 'datasets').mkdir(parents=True)
+        (rel_exp / 'config.json').write_text(json.dumps({'task': 'detect', 'names': ['x']}), encoding='utf-8')
+        w_dir = rel_exp / 'model' / 'train' / 'weights'
+        w_dir.mkdir(parents=True)
+        pt = w_dir / 'best.pt'
+        pt.write_bytes(b'fake')
+        import os
+        prev_cwd = os.getcwd()
+        try:
+            os.chdir(w_dir)
+            meta = detect_predict.resolve_model_export_metadata('best.pt')
+            self.assertEqual(meta.get('task'), 'detect')
+        finally:
+            os.chdir(prev_cwd)
+
+        # 4. _get_dataset bounds cache size to _MAX_CACHED_DATASETS
+        runtime = build_runtime_data_store(media_dir=self.media_dir, yolo_dir=self.yolo_dir)
+        for i in range(12):
+            d = self.media_dir / f"src_{i:02d}"
+            d.mkdir(exist_ok=True)
+            app_mod._get_dataset(runtime, f"src_{i:02d}")
+        self.assertLessEqual(len(runtime['_datasets']), app_mod._MAX_CACHED_DATASETS)
 
 
 if __name__ == '__main__':

@@ -88,6 +88,27 @@ def _sanitize_pct_range(raw_range: Any, min_span: float = 5.0) -> List[float]:
     return [round(lo, 3), round(hi, 3)]
 
 
+def _safe_float(val: Any, default: float, lo: float, hi: Optional[float] = None) -> float:
+    try:
+        v = float(default if val is None else val)
+    except (TypeError, ValueError):
+        v = float(default)
+    if not math.isfinite(v):
+        v = float(default)
+    v = max(lo, v)
+    if hi is not None:
+        v = min(hi, v)
+    return v
+
+
+def _safe_int(val: Any, default: int, lo: int, hi: int) -> int:
+    try:
+        v = int(float(default if val is None else val))
+    except (TypeError, ValueError, OverflowError):
+        v = int(default)
+    return max(lo, min(hi, v))
+
+
 def sanitize_preprocess_config(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     """Validate, clamp, and merge user-provided preprocessing config with defaults."""
     cfg = copy.deepcopy(DEFAULT_PREPROCESS_CONFIG)
@@ -95,8 +116,8 @@ def sanitize_preprocess_config(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         return cfg
 
     cfg['enabled'] = bool(raw.get('enabled', False))
-    cfg['min_visibility'] = max(0.01, min(1.0, float(raw.get('min_visibility', 0.20))))
-    cfg['min_box_px'] = max(1.0, float(raw.get('min_box_px', 4.0)))
+    cfg['min_visibility'] = _safe_float(raw.get('min_visibility'), 0.20, 0.01, 1.0)
+    cfg['min_box_px'] = _safe_float(raw.get('min_box_px'), 4.0, 1.0, 10000.0)
 
     sc = raw.get('static_crop')
     if isinstance(sc, dict):
@@ -107,17 +128,17 @@ def sanitize_preprocess_config(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     tile = raw.get('tile')
     if isinstance(tile, dict):
         cfg['tile']['enabled'] = bool(tile.get('enabled', False))
-        cfg['tile']['rows'] = max(1, min(8, int(tile.get('rows', 2))))
-        cfg['tile']['cols'] = max(1, min(8, int(tile.get('cols', 2))))
-        cfg['tile']['overlap_percent'] = max(0.0, min(50.0, float(tile.get('overlap_percent', 10.0))))
-        cfg['tile']['keep_empty_ratio'] = max(0.0, min(1.0, float(tile.get('keep_empty_ratio', 0.0))))
+        cfg['tile']['rows'] = _safe_int(tile.get('rows'), 2, 1, 8)
+        cfg['tile']['cols'] = _safe_int(tile.get('cols'), 2, 1, 8)
+        cfg['tile']['overlap_percent'] = _safe_float(tile.get('overlap_percent'), 10.0, 0.0, 50.0)
+        cfg['tile']['keep_empty_ratio'] = _safe_float(tile.get('keep_empty_ratio'), 0.0, 0.0, 1.0)
 
     iso = raw.get('isolate_objects')
     if isinstance(iso, dict):
         cfg['isolate_objects']['enabled'] = bool(iso.get('enabled', False))
-        cfg['isolate_objects']['padding_percent'] = max(0.0, min(100.0, float(iso.get('padding_percent', 10.0))))
+        cfg['isolate_objects']['padding_percent'] = _safe_float(iso.get('padding_percent'), 10.0, 0.0, 100.0)
         cfg['isolate_objects']['square_crop'] = bool(iso.get('square_crop', False))
-        cfg['isolate_objects']['min_crop_px'] = max(2, min(512, int(iso.get('min_crop_px', 8))))
+        cfg['isolate_objects']['min_crop_px'] = _safe_int(iso.get('min_crop_px'), 8, 2, 512)
 
     # Isolate Objects converts dataset into Classification -> mutually exclusive with Tile grid
     if cfg['isolate_objects']['enabled']:

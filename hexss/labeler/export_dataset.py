@@ -40,9 +40,9 @@ def _sanitize_stem_token(text: str) -> str:
 
 
 def _build_source_export_prefix(src_path: Path, is_dir: bool) -> str:
-    """Build a collision-free source prefix using media type + short name hash."""
+    """Build a collision-free source prefix using media type + resolved path hash."""
     kind = 'dir' if is_dir else 'vid'
-    raw_id = f"{kind}:{src_path.name}"
+    raw_id = f"{kind}:{src_path.resolve().as_posix()}"
     short_hash = hashlib.sha1(raw_id.encode('utf-8')).hexdigest()[:6]
     safe_name = _sanitize_stem_token(src_path.name)
     return f"{safe_name}__{short_hash}"
@@ -54,7 +54,7 @@ def _build_export_stem(prefix: str, frame_key: str, is_dir: bool, duplicate_stem
         return f"{prefix}__{_sanitize_stem_token(frame_key)}"
     key_path = Path(frame_key)
     stem = _sanitize_stem_token(key_path.stem)
-    if key_path.stem in duplicate_stems:
+    if key_path.stem.lower() in duplicate_stems:
         ext = _sanitize_stem_token(key_path.suffix.lstrip('.'))
         return f"{prefix}__{stem}_{ext}" if ext else f"{prefix}__{stem}"
     return f"{prefix}__{stem}"
@@ -200,7 +200,7 @@ def convert_to_detection_datasets(
 
         ds = MediaDataset(src_path)
         prefix = _build_source_export_prefix(src_path, is_dir)
-        stem_counts = Counter(Path(k).stem for k in (all_dir_keys or keys)) if is_dir else Counter()
+        stem_counts = Counter(Path(k).stem.lower() for k in (all_dir_keys or keys)) if is_dir else Counter()
         duplicate_stems = {s for s, c in stem_counts.items() if c > 1}
         local_rng = random.Random()
 
@@ -243,12 +243,12 @@ def convert_to_detection_datasets(
                                         if _write_classify_sample(cls_dir, iso_stem, iso.image):
                                             added_base += 1
                                             if subset == 'train' and do_augment:
-                                                dummy_boxes: List[BoxItem] = [(0, [0.5, 0.5, 1.0, 1.0])]
                                                 variants = generate_augmented_samples(
                                                     iso.image,
-                                                    dummy_boxes,
+                                                    [],
                                                     aug_cfg,
                                                     rng=local_rng,
+                                                    require_boxes=False,
                                                 )
                                                 for aug_idx, (aug_img, _) in enumerate(variants, start=1):
                                                     if is_stopped():
@@ -346,21 +346,23 @@ def convert_to_detection_datasets(
                 t_cdir.mkdir(parents=True, exist_ok=True)
                 v_cdir.mkdir(parents=True, exist_ok=True)
                 if not any(v_cdir.glob('*.png')):
-                    cands = [p for p in sorted(t_cdir.glob('*.png')) if '_aug' not in p.stem]
+                    cands = [p for p in sorted(t_cdir.glob('*.png')) if not re.search(r'_aug\d+$', p.stem)]
                     if cands:
                         shutil.copy2(cands[0], v_cdir / cands[0].name)
+                        exported_base_frames += 1
         global_names = sorted(global_names)
     else:
         val_img_dir = datasets_root / 'valid' / 'images'
         train_img_dir = datasets_root / 'train' / 'images'
         if valid_ratio > 0 and not any(val_img_dir.iterdir()):
-            base_candidates = [p for p in sorted(train_img_dir.glob('*.png')) if '_aug' not in p.stem]
+            base_candidates = [p for p in sorted(train_img_dir.glob('*.png')) if not re.search(r'_aug\d+$', p.stem)]
             if base_candidates:
                 pick = base_candidates[0]
                 lbl_src = datasets_root / 'train' / 'labels' / f"{pick.stem}.txt"
                 shutil.copy2(pick, val_img_dir / pick.name)
                 if lbl_src.exists():
                     shutil.copy2(lbl_src, datasets_root / 'valid' / 'labels' / lbl_src.name)
+                exported_base_frames += 1
 
     update_status("Saving config...", 99)
     output_path.mkdir(parents=True, exist_ok=True)
